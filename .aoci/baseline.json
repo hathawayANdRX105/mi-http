@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "created_at": "2026-12-03T07:49:41Z",
+  "updated_at": "2026-12-03T08:09:56Z",
+  "files": {
+    ".gitattributes": {
+      "role": "index",
+      "sha256": "21fa16a2122e2b0360b47502c577428b645437e08e9e87ffba661f84853cb476",
+      "size": 291,
+      "normalized_sha256": "21fa16a2122e2b0360b47502c577428b645437e08e9e87ffba661f84853cb476"
+    },
+    ".gitignore": {
+      "role": "index",
+      "sha256": "3e7a3d5370e3a6ecc3386cf013ee675d19e1156f2d1ebd99a4ab63caff509313",
+      "size": 69,
+      "normalized_sha256": "3e7a3d5370e3a6ecc3386cf013ee675d19e1156f2d1ebd99a4ab63caff509313"
+    },
+    "AGENTS.md": {
+      "role": "index",
+      "sha256": "abcec6ea00ba0ad5a7bf1710443bab149915e38d67ebe1d1ae2e13cab5e54759",
+      "size": 14464,
+      "normalized_sha256": "abcec6ea00ba0ad5a7bf1710443bab149915e38d67ebe1d1ae2e13cab5e54759"
+    },
+    "README.md": {
+      "role": "index",
+      "sha256": "5fd95592f73d085f074612c934742b59a1be360ba5715df8edfd01edf3941ee8",
+      "size": 792,
+      "normalized_sha256": "5fd95592f73d085f074612c934742b59a1be360ba5715df8edfd01edf3941ee8"
+    },
+    "aoci.code.txt": {
+      "role": "index",
+      "sha256": "29036829d8f80093bcc768160423ed9763e49cc7c28e59523568243c2133e4bc",
+      "size": 2004,
+      "normalized_sha256": "29036829d8f80093bcc768160423ed9763e49cc7c28e59523568243c2133e4bc"
+    },
+    "aoci.meta.txt": {
+      "role": "index",
+      "sha256": "5ccd06dd2198435423141174e4f3eaed7e7645644070e0b5cc2e20dbc889172a",
+      "size": 2187,
+      "normalized_sha256": "5ccd06dd2198435423141174e4f3eaed7e7645644070e0b5cc2e20dbc889172a"
+    },
+    "aoci.txt": {
+      "role": "index",
+      "sha256": "8d947b29ad084e92f11fe722ed2a891c9a3dff33819543bcf4fd2e51a84eea96",
+      "size": 300,
+      "normalized_sha256": "8d947b29ad084e92f11fe722ed2a891c9a3dff33819543bcf4fd2e51a84eea96"
+    },
+    "build.zig": {
+      "role": "index",
+      "sha256": "5ab71bbd435aa56c7ada6c2f36a716c478194174c02e719044ea83f229fd7717",
+      "size": 1308,
+      "normalized_sha256": "5ab71bbd435aa56c7ada6c2f36a716c478194174c02e719044ea83f229fd7717"
+    },
+    "build.zig.zon": {
+      "role": "index",
+      "sha256": "8c02371e436c7a849c5b35eb7952d98efc5b2459737b8caeb77be57c753f97d1",
+      "size": 601,
+      "normalized_sha256": "8c02371e436c7a849c5b35eb7952d98efc5b2459737b8caeb77be57c753f97d1"
+    },
+    "src/http2.zig": {
+      "role": "index",
+      "sha256": "0cffd05b3ab12be5e24123aa659ac414c9d9d9b5195be05d6b125653b3786cb6",
+      "size": 9571,
+      "normalized_sha256": "0cffd05b3ab12be5e24123aa659ac414c9d9d9b5195be05d6b125653b3786cb6"
+    },
+    "src/protocol.zig": {
+      "role": "index",
+      "sha256": "7c474cc19d6139cb0f6788498222ce4181151434ed80a7c3265c023076ea908d",
+      "size": 4220,
+      "normalized_sha256": "7c474cc19d6139cb0f6788498222ce4181151434ed80a7c3265c023076ea908d"
+    },
+    "src/serve.zig": {
+      "role": "index",
+      "sha256": "6b2088a877d18546334edb17d7380260858782d6f9527620a582118b0835d18c",
+      "size": 13783,
+      "normalized_sha256": "6b2088a877d18546334edb17d7380260858782d6f9527620a582118b0835d18c"
+    }
+  },
+  "managed_scope": {
+    "version": "managed-scope-baseline/v1",
+    "policy_identity": "ba0506923afce72842b78b3dd5d87b8b860cc39bf6c60d46211ada1ddba6e425",
+    "observe_change_policy": "review_required",
+    "budget_policy_identity": "15e9b37a6c57e9bf03c9df3d0d049eb5b9a7f5540f9d34960408114e2538a32d",
+    "budget_policy": {
+      "version": "cognition-budget-policy/v1",
+      "mode": "enforce",
+      "whole_index": {
+        "target_tokens": 200000,
+        "warning_tokens": 300000,
+        "max_tokens": 400000
+      },
+      "r": [
+        {
+          "min_c": 1,
+          "max_c": 4,
+          "target_tokens": 25,
+          "max_tokens": 50
+        },
+        {
+          "min_c": 5,
+          "max_c": 7,
+          "target_tokens": 45,
+          "max_tokens": 90
+        },
+        {
+          "min_c": 8,
+          "max_c": 8,
+          "target_tokens": 70,
+          "max_tokens": 140
+        },
+        {
+          "min_c": 9,
+          "max_c": 9,
+          "target_tokens": 90,
+          "max_tokens": 180
+        }
+      ],
+      "s": [
+        {
+          "min_c": 1,
+          "max_c": 4,
+          "target_tokens": 20,
+          "max_tokens": 40
+        },
+        {
+          "min_c": 5,
+          "max_c": 7,
+          "target_tokens": 40,
+          "max_tokens": 80
+        },
+        {
+          "min_c": 8,
+          "max_c": 8,
+          "target_tokens": 70,
+          "max_tokens": 140
+        },
+        {
+          "min_c": 9,
+          "max_c": 9,
+          "target_tokens": 100,
+          "max_tokens": 200
+        }
+      ]
+    },
+    "apply_authorization_mode": "auto"
+  }
+}

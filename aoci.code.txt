@@ -1,0 +1,14 @@
+#AOCI-CODE-VOLUME: 1
+
+===/<repository>/===
+.gitattributes[FV4T]: F:规定文本文件使用 LF 行尾 | R:- | A:- | S:由 AOCI 初始化生成，确保跨平台检出稳定
+.gitignore[FV4T]: F:排除构建缓存、输出目录与 AOCI 运行资产 | R:- | A:- | S:zig-pkg 与 .zig-cache 可由构建过程重建
+AGENTS.md[SG6S]: F:规定基础库边界、模块命名、验证命令与 AOCI 维护方式 | R:code:aoci.txt,code:aoci.meta.txt,code:aoci.code.txt | A:- | S:aoci:begin 至 aoci:end 区块由工具维护，不得手编
+README.md[SG7T]: F:说明库定位、能力、构建与依赖方式 | R:code:build.zig,code:build.zig.zon | A:- | S:对外模块名固定为 http_serve
+build.zig[XV9T]: F:定义 http_serve 模块、httpx 依赖与测试步骤 | R:code:build.zig.zon,code:src/serve.zig,code:src/http2.zig | A:build,test | S:模块名固定为 http_serve；serve 与 http2 分别收集测试
+build.zig.zon[XV7T]: F:声明 mi_http 包身份、Zig 版本与 httpx 锁定依赖 | R:code:build.zig | A:- | S:httpx 仅用于 HTTP/2 协议引擎，升级须同步 hash 与注释
+
+===/<repository>/src/===
+http2.zig[MN8M]: F:在 httpx 协议引擎上实现 h2c 连接、请求投影与完整字节响应 | R:code:src/protocol.zig,code:src/serve.zig,code:build.zig.zon | A:serve,isH2Preface | S:读取必须经过连接 reader 以保留嗅探字节；每次 readVec 只取部分数据以避免握手死锁；流式响应返回 501 并关闭调用方流
+protocol.zig[CN5S]: F:定义请求、响应、处理器与拉取式响应流的通用词汇 | R:code:src/serve.zig,code:src/http2.zig | A:Handler,ByteStream,Request,Response | S:请求字符串仅在 Handler 调用期间有效；ByteStream 块在下次拉取前有效
+serve.zig[RN6M]: F:实现 HTTP/1.1 与 h2c 的监听、协议嗅探、请求解码和响应写入 | R:code:src/protocol.zig,code:src/http2.zig | A:run,parseListen | S:每连接一个 worker；请求体超过上限在处理器运行前返回 413；流式响应在 h1 立即 flush

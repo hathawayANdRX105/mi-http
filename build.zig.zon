@@ -1,0 +1,20 @@
+.{
+    .name = .mi_http,
+    .version = "0.1.0",
+    .fingerprint = 0x5489267d0fb329d3,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // httpx.zig：仅使用 HTTP/2 协议引擎（Session + HPACK + 流控）。
+        .httpx = .{
+            .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/fefbe6309aef7dd2666927167b387fe3dcc46054.tar.gz",
+            .hash = "httpx-0.2.4-8qj2epQhTQGNuUxY5AftCiN1eW1GEltuUyChdvP4QqqC",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "AGENTS.md",
+    },
+}
