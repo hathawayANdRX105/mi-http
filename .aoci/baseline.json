@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-03T07:49:41Z",
-  "updated_at": "2026-12-04T13:56:36Z",
+  "updated_at": "2026-12-04T18:08:56Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -23,15 +23,15 @@
     },
     "README.md": {
       "role": "index",
-      "sha256": "5fd95592f73d085f074612c934742b59a1be360ba5715df8edfd01edf3941ee8",
-      "size": 792,
-      "normalized_sha256": "5fd95592f73d085f074612c934742b59a1be360ba5715df8edfd01edf3941ee8"
+      "sha256": "38aa6a8973bfd2c8dd87e5f6816d11b948f9549ba79e8a2cb04ecd451e921730",
+      "size": 1265,
+      "normalized_sha256": "38aa6a8973bfd2c8dd87e5f6816d11b948f9549ba79e8a2cb04ecd451e921730"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "add7b10ce5eb26a4c226f4173bfa33b895aa0fc846cdd19c406ac2daeb20db8c",
-      "size": 2269,
-      "normalized_sha256": "add7b10ce5eb26a4c226f4173bfa33b895aa0fc846cdd19c406ac2daeb20db8c"
+      "sha256": "906fe6743488afb527fd2d74edc1e8bd8b14561524ab313d57cafc31db078a6d",
+      "size": 2429,
+      "normalized_sha256": "906fe6743488afb527fd2d74edc1e8bd8b14561524ab313d57cafc31db078a6d"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -65,15 +65,15 @@
     },
     "src/protocol.zig": {
       "role": "index",
-      "sha256": "7c474cc19d6139cb0f6788498222ce4181151434ed80a7c3265c023076ea908d",
-      "size": 4220,
-      "normalized_sha256": "7c474cc19d6139cb0f6788498222ce4181151434ed80a7c3265c023076ea908d"
+      "sha256": "7c0d2d55df0e359ec6f390f58ab17fc920f436706c0d5ed75d5be109a56c79ed",
+      "size": 9904,
+      "normalized_sha256": "7c0d2d55df0e359ec6f390f58ab17fc920f436706c0d5ed75d5be109a56c79ed"
     },
     "src/serve.zig": {
       "role": "index",
-      "sha256": "3623a78d49aed6332850771b6660f98f54023ad5c0c33778f135ad9fa31d9214",
-      "size": 20771,
-      "normalized_sha256": "3623a78d49aed6332850771b6660f98f54023ad5c0c33778f135ad9fa31d9214"
+      "sha256": "dbbae106fef64020ecc49e18ad494a3595a25c3029ffb538af1c1f7ba7315dff",
+      "size": 33468,
+      "normalized_sha256": "dbbae106fef64020ecc49e18ad494a3595a25c3029ffb538af1c1f7ba7315dff"
     }
   },
   "managed_scope": {

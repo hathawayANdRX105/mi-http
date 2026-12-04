@@ -126,11 +126,155 @@ pub const Handler = struct {
     }
 };
 
+/// 管线一级中间件的返回值。
+///
+/// 与洋葱模型不同：中间件不接收 `next`，也不能在调用后修改响应。
+/// 它只能把（可能修改过的）请求交给下一级，或直接短路应答。
+pub const StageResult = union(enum) {
+    /// 继续：把可能已修改的请求交给下一级。
+    next: Request,
+    /// 短路：直接用该响应应答，后续 Stage 与终端 Handler 都不执行。
+    respond: Response,
+};
+
+/// 管线中的一级中间件：context + 处理函数。
+///
+/// 处理函数形如 `fn handle(self: *T, allocator: Allocator, request: Request)
+/// anyerror!StageResult`，用 [`Stage.from`] 包装成类型擦除的 Stage。
+pub const Stage = struct {
+    context: *anyopaque,
+    run_fn: *const fn (context: *anyopaque, allocator: Allocator, request: Request) anyerror!StageResult,
+
+    /// 从具体中间件实例取 Stage，实例必须比 Stage 活得久。
+    pub fn from(comptime T: type, instance: *T) Stage {
+        return .{ .context = instance, .run_fn = StageImpl(T).run };
+    }
+};
+
+fn StageImpl(comptime T: type) type {
+    return struct {
+        fn run(context: *anyopaque, allocator: Allocator, request: Request) anyerror!StageResult {
+            const self: *T = @ptrCast(@alignCast(context));
+            return self.handle(allocator, request);
+        }
+    };
+}
+
+/// 线性管线：按数组顺序执行 Stage，全部通过后调用终端 Handler。
+///
+/// 没有洋葱式递归、没有每请求分配：一次 for 循环加每级一次直接调用。
+/// 数组顺序即执行顺序，前级短路后后续 Stage 与终端都不运行。
+pub const Pipeline = struct {
+    stages: []const Stage,
+    terminal: Handler,
+
+    /// 执行管线并返回终端或短路响应。
+    pub fn handle(self: *Pipeline, allocator: Allocator, request: Request) anyerror!Response {
+        var current = request;
+
+        for (self.stages) |stage| {
+            switch (try stage.run_fn(stage.context, allocator, current)) {
+                .next => |next_request| current = next_request,
+                .respond => |response| return response,
+            }
+        }
+
+        return self.terminal.handle(allocator, current);
+    }
+
+    /// 取一个指向本管线的 [`Handler`]；调用方必须让本 `Pipeline`
+    /// 值保持存活。
+    pub fn handler(self: *Pipeline) Handler {
+        return Handler.from(Pipeline, self);
+    }
+};
+
 pub const Options = struct {
     /// 要绑定的 `host:port`。
     listen: []const u8,
     /// 请求体上限（字节）。超过上限的请求会在处理器运行前返回 413，
     /// 因此单个客户端无法耗尽进程资源。
     max_body_bytes: usize = 16 * 1024,
+    /// 连接 worker（线程）数。0 为自动：CPU 数，上限 16。
+    ///
+    /// 每条连接独占一个 worker 直到关闭。超过
+    /// `workers + queue_capacity` 的连接立即 503 关闭；介于两者之间的
+    /// 连接在有界队列里等待空闲 worker，因此线程数始终封顶。
+    workers: usize = 0,
+    /// 等待队列容量（已接受但还没被 worker 取走的连接数上限）。
+    ///
+    /// 队列里的连接不占线程，只占一个 fd；0 表示不留缓冲，超额连接
+    /// 立即 503。
+    queue_capacity: usize = 64,
     handler: Handler,
 };
+
+const PipelineTestStage = struct {
+    order: *std.ArrayListUnmanaged(u8),
+    tag: u8,
+    deny: bool = false,
+
+    fn handle(self: *PipelineTestStage, allocator: Allocator, request: Request) anyerror!StageResult {
+        try self.order.append(allocator, self.tag);
+
+        if (self.deny) {
+            return .{ .respond = .{ .status = 401, .body = .{ .bytes = "" } } };
+        }
+
+        // 修改请求再交给下一级，验证 next 载荷生效。
+        var next_request = request;
+        next_request.query = try std.fmt.allocPrint(allocator, "stage={c}", .{self.tag});
+        return .{ .next = next_request };
+    }
+};
+
+const PipelineTestCore = struct {
+    fn handle(self: *@This(), allocator: Allocator, request: Request) anyerror!Response {
+        _ = self;
+        const body = try std.fmt.allocPrint(allocator, "{s}?{s}", .{ request.path, request.query });
+        return .{ .status = 200, .body = .{ .bytes = body } };
+    }
+};
+
+test "Pipeline：按数组顺序执行，短路时停止" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const arena_allocator = arena.allocator();
+
+    var order: std.ArrayListUnmanaged(u8) = .empty;
+
+    var first_stage: PipelineTestStage = .{ .order = &order, .tag = 'a' };
+    var second_stage: PipelineTestStage = .{ .order = &order, .tag = 'b' };
+    var core: PipelineTestCore = .{};
+
+    var pipeline = Pipeline{
+        .stages = &.{
+            Stage.from(PipelineTestStage, &first_stage),
+            Stage.from(PipelineTestStage, &second_stage),
+        },
+        .terminal = Handler.from(PipelineTestCore, &core),
+    };
+
+    const response = try pipeline.handle(arena_allocator, .{ .method = "GET", .path = "/x" });
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    // 两级都执行，最后一级修改的 query 传给终端。
+    try std.testing.expectEqualStrings("ab", order.items);
+    try std.testing.expectEqualStrings("/x?stage=b", response.body.bytes);
+
+    // 中间级短路：后续 Stage 与终端都不运行。
+    var deny_stage: PipelineTestStage = .{ .order = &order, .tag = 'd', .deny = true };
+    order.clearRetainingCapacity();
+
+    var denied_pipeline = Pipeline{
+        .stages = &.{
+            Stage.from(PipelineTestStage, &deny_stage),
+            Stage.from(PipelineTestStage, &second_stage),
+        },
+        .terminal = Handler.from(PipelineTestCore, &core),
+    };
+
+    const denied = try denied_pipeline.handle(arena_allocator, .{ .method = "GET", .path = "/x" });
+    try std.testing.expectEqual(@as(u16, 401), denied.status);
+    try std.testing.expectEqualStrings("d", order.items);
+}

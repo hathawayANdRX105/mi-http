@@ -1,8 +1,10 @@
 //! 与传输无关的 HTTP 服务循环。
 //!
-//! 绑定监听器，每个 worker 线程接受一个连接，嗅探 HTTP/2 prior knowledge
-//! 与 HTTP/1.1，解码请求，交给 [`protocol.Handler`]，再按连接所使用的
-//! 协议写回响应。
+//! 绑定监听器，固定数量的 worker 线程（`Options.workers`，默认 CPU 数
+//! 且上限 16）轮流从接受循环领取连接，一条连接独占一个 worker 嗅探
+//! HTTP/2 prior knowledge 与 HTTP/1.1，解码请求，交给
+//! [`protocol.Handler`]，再按连接所使用的协议写回响应。超出上限的
+//! 连接立即 503 关闭，因此连接数与线程数都封顶。
 //!
 //! 调用方共用同一个 HTTP 协议栈，各自挂载处理器。本文件不包含应用
 //! 规则，也不指名任何应用。
@@ -21,23 +23,246 @@ pub const ByteStream = protocol.ByteStream;
 pub const Body = protocol.Body;
 pub const Response = protocol.Response;
 pub const Handler = protocol.Handler;
+pub const Stage = protocol.Stage;
+pub const StageResult = protocol.StageResult;
+pub const Pipeline = protocol.Pipeline;
 pub const Options = protocol.Options;
 
 /// 绑定 `options.listen`，应答连接直到进程停止。
 ///
-/// 扇出为每连接一个 worker 线程：接受循环创建 worker 后立即继续接受。
-/// 因此请求不会因另一个连接上的慢请求而排队。
+/// 固定数量的 worker 线程从接受循环领取连接，一条连接独占一个 worker
+/// 直到关闭。已接受的连接最多 `workers + queue_capacity` 条在册：
+/// 超过 worker 数的部分在有界 FIFO 队列里等待，再超出的连接立即收到
+/// 503 并关闭，因此线程数与在册连接数都有硬上限。
 pub fn run(a: Allocator, io: std.Io, options: Options) !void {
     const addr = try parseListen(options.listen);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
+    const workers = resolveWorkerCount(options.workers);
+
+    var pool = try Pool.init(a, io, workers, options.queue_capacity);
+    defer pool.deinit();
+
+    // spawn 失败时已启动的 worker 由 deinit 收尾，这里上抛让调用方
+    // 决定是否终止，而不是带着空池假装在服务。
+    try pool.start();
+
     while (true) {
         const conn = try listener.accept(io);
-        const worker = try std.Thread.spawn(.{}, serveConnection, .{ a, io, conn, options });
-        worker.detach();
+
+        if (!pool.tryAcquire()) {
+            refuse(io, conn);
+            continue;
+        }
+
+        pool.post(Connection{ .stream = conn, .options = options }) catch {
+            // 队列只在关闭后才会拒绝；此时进程即将退出，直接关连接。
+            pool.release();
+            conn.close(io);
+        };
     }
 }
+
+/// 自动 worker 数的硬上限，避免大核数机器上默认值过高。
+const max_auto_workers: usize = 16;
+
+/// 读取 CPU 数失败时的回退 worker 数。
+const fallback_auto_workers: usize = 4;
+
+/// worker 线程栈大小：连接循环只在栈上放两个 4 KiB 的读写缓冲，
+/// h2c 桥接再深一层；512 KiB 留足余量且远小于默认 16 MiB。
+const worker_stack_bytes: usize = 512 * 1024;
+
+/// 拒绝响应写入用的栈缓冲，503 报文远小于该值。
+const refuse_write_buffer_bytes: usize = 256;
+
+const overload_body: []const u8 = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nretry-after: 1\r\nconnection: close\r\n\r\n";
+
+/// 解析 worker 数：0 表示自动，取 CPU 数并钳制到 1..max_auto_workers。
+fn resolveWorkerCount(configured: usize) usize {
+    if (configured != 0) return configured;
+
+    const cpu_count = std.Thread.getCpuCount() catch fallback_auto_workers;
+    return @min(@max(cpu_count, 1), max_auto_workers);
+}
+
+/// 池满时立即拒绝：写一个不含正文的 503 并关闭连接。
+fn refuse(io: std.Io, conn: std.Io.net.Stream) void {
+    defer conn.close(io);
+
+    var write_buffer: [refuse_write_buffer_bytes]u8 = undefined;
+    var writer = conn.writer(io, &write_buffer);
+    writer.interface.writeAll(overload_body) catch return;
+    writer.interface.flush() catch return;
+}
+
+const Connection = struct {
+    stream: std.Io.net.Stream,
+    options: Options,
+};
+
+/// 固定 worker 池：N 个线程消费一条 FIFO 队列。入队前必须先
+/// `tryAcquire` 拿到名额，名额数 = worker 数 + `queue_capacity`，
+/// 因此队列长度有上限、不接受超额连接。
+///
+/// 这不是通用线程池：任务只有"服务一条连接"一种，shutdown 也只由
+/// `run` 的栈展开触发（进程退出路径），没有取消、统计或动态扩缩。
+const Pool = struct {
+    const PopError = error{Closed};
+
+    allocator: Allocator,
+    io: std.Io,
+    worker_count: usize,
+    /// 可同时在册的连接数 = worker 数 + 队列容量；超额连接被
+    /// `tryAcquire` 拒绝并由接受循环回 503。
+    permits: usize,
+    /// 保护 permits 与队列，condition 只用于唤醒等待连接的 worker。
+    mutex: std.Io.Mutex = .init,
+    not_empty: std.Io.Condition = .init,
+    /// 已接受但还没被 worker 取走的连接，长度不超过 queue_capacity。
+    queue: std.ArrayListUnmanaged(Connection) = .empty,
+    /// 队列头索引，出队 O(1)；队列空时整体回收。
+    queue_head: usize = 0,
+    /// worker 线程句柄，deinit 逐个 join 后才释放队列内存。
+    threads: std.ArrayListUnmanaged(std.Thread) = .empty,
+    /// 置位后 worker 从 pop 收到 error.Closed 并退出。
+    closed: bool = false,
+
+    fn init(allocator: Allocator, io: std.Io, worker_count: usize, queue_capacity: usize) !Pool {
+        const permits = std.math.add(usize, worker_count, queue_capacity) catch
+            return error.InvalidCapacity;
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .worker_count = worker_count,
+            .permits = permits,
+        };
+    }
+
+    /// 关闭队列并 join 全部 worker：worker 醒来后看到 closed 即退出，
+    /// 因此之后释放队列与线程表是安全的。
+    ///
+    /// 关闭会关闭仍在排队等待的连接。已经在服务连接上的 worker 必须等
+    /// 该连接结束（keep-alive 空闲连接没有读超时），因此本函数可能长时间
+    /// 阻塞；调用方应只在进程退出路径使用。
+    fn deinit(self: *Pool) void {
+        self.close();
+        for (self.threads.items) |t| t.join();
+        self.allocator.free(self.threads.allocatedSlice());
+        self.allocator.free(self.queue.allocatedSlice());
+    }
+
+    fn start(self: *Pool) !void {
+        // spawn 失败时 close() 让已启动的 worker 退出，deinit 负责 join。
+        while (self.threads.items.len < self.worker_count) {
+            const spawned = std.Thread.spawn(
+                .{ .stack_size = worker_stack_bytes },
+                workerMain,
+                .{self},
+            ) catch |err| {
+                self.close();
+                return err;
+            };
+
+            // 线程表扩容失败时先把刚 spawn 的线程 join 掉，否则它会
+            // 逃出 deinit 的统计并在队列内存释放后继续访问 self。
+            self.threads.append(self.allocator, spawned) catch |err| {
+                self.close();
+                spawned.join();
+                return err;
+            };
+        }
+    }
+
+    fn close(self: *Pool) void {
+        self.mutex.lockUncancelable(self.io);
+
+        self.closed = true;
+
+        // 排队中的连接从未被服务：关掉 socket 并归还在册名额。
+        for (self.queue.items[self.queue_head..]) |conn| {
+            conn.stream.close(self.io);
+            self.permits += 1;
+        }
+
+        self.queue.clearRetainingCapacity();
+        self.queue_head = 0;
+
+        self.mutex.unlock(self.io);
+        self.not_empty.broadcast(self.io);
+    }
+
+    /// 尝试占用一个并发名额。池满返回 false。
+    fn tryAcquire(self: *Pool) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (self.permits == 0) return false;
+
+        self.permits -= 1;
+        return true;
+    }
+
+    fn release(self: *Pool) void {
+        self.mutex.lockUncancelable(self.io);
+        self.permits += 1;
+        self.mutex.unlock(self.io);
+    }
+
+    /// 当前可用名额，仅用于测试与诊断。
+    fn currentPermits(self: *Pool) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        return self.permits;
+    }
+
+    /// 把连接放入队列并唤醒一个 worker。名额已在 `tryAcquire` 拿到。
+    fn post(self: *Pool, conn: Connection) !void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+
+            try self.queue.append(self.allocator, conn);
+        }
+
+        self.not_empty.signal(self.io);
+    }
+
+    fn pop(self: *Pool) PopError!Connection {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        while (!self.closed and self.queue_head == self.queue.items.len) {
+            self.not_empty.waitUncancelable(self.io, &self.mutex);
+        }
+
+        // 关闭后不再服务新连接；worker 据此退出，`deinit` 才能安全
+        // 释放队列内存（否则 worker 会在已释放的栈上继续等待）。
+        if (self.queue_head == self.queue.items.len) return error.Closed;
+
+        const conn = self.queue.items[self.queue_head];
+        self.queue_head += 1;
+
+        // 队列已空时整体回收，避免 head 无限增长。
+        if (self.queue_head == self.queue.items.len) {
+            self.queue.clearRetainingCapacity();
+            self.queue_head = 0;
+        }
+
+        return conn;
+    }
+
+    fn workerMain(self: *Pool) void {
+        while (true) {
+            const conn = self.pop() catch return;
+            serveConnection(self.allocator, self.io, conn.stream, conn.options);
+            self.release();
+        }
+    }
+};
 
 fn serveConnection(a: Allocator, io: std.Io, conn: std.Io.net.Stream, options: Options) void {
     defer conn.close(io);
@@ -489,3 +714,128 @@ test "HTTP/1.1 keep-alive: 请求体截断返回 400 并结束连接" {
     try std.testing.expectEqual(@as(usize, 0), probe.calls);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "400 Bad Request") != null);
 }
+
+test "池：并发名额用尽后 tryAcquire 失败，release 后恢复" {
+    const io = std.testing.io;
+    var pool = try Pool.init(std.testing.allocator, io, 2, 0);
+    defer pool.deinit();
+
+    try std.testing.expect(pool.tryAcquire());
+    try std.testing.expect(pool.tryAcquire());
+    // 无名额缓冲：两个连接在服务时第三个必须被拒绝，而不是排队。
+    try std.testing.expect(!pool.tryAcquire());
+    pool.release();
+    try std.testing.expect(pool.tryAcquire());
+    pool.release();
+    pool.release();
+
+    // 队列容量扩大在册上限：1 个 worker + 2 个等待名额 = 3。
+    var queued_pool = try Pool.init(std.testing.allocator, io, 1, 2);
+    defer queued_pool.deinit();
+    try std.testing.expect(queued_pool.tryAcquire());
+    try std.testing.expect(queued_pool.tryAcquire());
+    try std.testing.expect(queued_pool.tryAcquire());
+    try std.testing.expect(!queued_pool.tryAcquire());
+}
+
+/// 测试用的已连接 socket 对。Pool.close 会真的关闭排队连接，
+/// 因此必须用真实 fd，不能用 -1 假句柄。
+const TestSocketPair = struct {
+    server: std.Io.net.Stream,
+    client: std.Io.net.Stream,
+
+    fn init(io: std.Io) !TestSocketPair {
+        _ = io;
+
+        // `Io.net.Socket.createPair` 在当前 Io 实现上返回 EOPNOTSUPP，
+        // 直接走 Linux socketpair，测试只在本机 Linux 跑。
+        var fds: [2]std.posix.fd_t = undefined;
+        const rc = std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+        if (std.posix.errno(rc) != .SUCCESS) return error.SocketPairFailed;
+
+        // address 只用于日志里的 peer 文本，给一个合法的环回地址。
+        const address: std.Io.net.IpAddress = .{
+            .ip4 = try std.Io.net.Ip4Address.parse("127.0.0.1", 0),
+        };
+
+        return .{
+            .server = .{ .socket = .{ .handle = fds[0], .address = address } },
+            .client = .{ .socket = .{ .handle = fds[1], .address = address } },
+        };
+    }
+
+    fn deinit(self: *TestSocketPair, io: std.Io) void {
+        self.client.close(io);
+    }
+};
+
+test "池：入队与出队保持顺序，close 关闭排队连接" {
+    const io = std.testing.io;
+
+    var pool = try Pool.init(std.testing.allocator, io, 4, 1);
+    defer pool.deinit();
+
+    var pair = try TestSocketPair.init(io);
+    defer pair.deinit(io);
+
+    const opts = Options{
+        .listen = "",
+        .handler = Handler.from(ProbeHandler, &probe_handler),
+    };
+
+    _ = pool.tryAcquire();
+    try pool.post(.{ .stream = pair.server, .options = opts });
+
+    try std.testing.expectEqual(@as(usize, 1), pool.queue.items.len);
+
+    const got = try pool.pop();
+    try std.testing.expectEqual(pair.server.socket.handle, got.stream.socket.handle);
+    try std.testing.expectEqual(@as(usize, pool.queue.items.len), pool.queue_head);
+
+    // close 必须关闭排队连接的 socket：对端读到 EOF 而不是继续挂着。
+    _ = pool.tryAcquire();
+    try pool.post(.{ .stream = pair.server, .options = opts });
+    pool.close();
+
+    var read_buffer: [4]u8 = undefined;
+    var reader = pair.client.reader(io, &read_buffer);
+    const read_count = try reader.interface.readSliceShort(&read_buffer);
+    try std.testing.expectEqual(@as(usize, 0), read_count);
+}
+
+test "池：start 启动的 worker 消费连接并被 deinit join" {
+    const io = std.testing.io;
+
+    var pool = try Pool.init(std.testing.allocator, io, 1, 1);
+    try pool.start();
+    defer pool.deinit();
+
+    var pair = try TestSocketPair.init(io);
+    defer pair.deinit(io);
+
+    const opts = Options{
+        .listen = "",
+        .handler = Handler.from(ProbeHandler, &probe_handler),
+    };
+
+    _ = pool.tryAcquire();
+    try pool.post(.{ .stream = pair.server, .options = opts });
+
+    // worker 读到对端未发送任何数据后的 EOF 即收尾并归还名额。
+    var spins: usize = 0;
+    while (pool.currentPermits() != 1 and spins < 2000) : (spins += 1) {
+        try std.Io.sleep(io, .{ .nanoseconds = std.time.ns_per_ms }, .awake);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), pool.currentPermits());
+}
+
+const ProbeHandler = struct {
+    pub fn handle(_: *ProbeHandler, a: Allocator, request: Request) anyerror!Response {
+        _ = a;
+        _ = request;
+        return .{ .status = 200, .body = .empty };
+    }
+};
+
+var probe_handler: ProbeHandler = .{};
