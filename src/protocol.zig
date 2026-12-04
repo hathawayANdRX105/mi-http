@@ -206,6 +206,17 @@ pub const Options = struct {
     /// 队列里的连接不占线程，只占一个 fd；0 表示不留缓冲，超额连接
     /// 立即 503。
     queue_capacity: usize = 64,
+    /// 连接建立后等待首个请求字节的上限（毫秒），0 表示不设上限。
+    ///
+    /// 超时后服务端主动关闭连接并释放 worker，用于挡住只建连不发数据的
+    /// 客户端。默认与 httpx 的 initialRequest 语义对齐。
+    initial_timeout_ms: u32 = 10_000,
+    /// keep-alive 空闲等待下一个请求的上限（毫秒），0 表示不设上限。
+    ///
+    /// 超时后关闭连接并释放 worker，避免浏览器的空闲标签页长期占坑。
+    /// 默认与 httpx 的 keepAliveIdle 一致；只作用于 HTTP/1.1，h2 连接
+    /// 由协议自身的 PING 保活。
+    idle_timeout_ms: u32 = 30_000,
     handler: Handler,
 };
 

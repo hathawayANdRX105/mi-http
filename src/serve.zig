@@ -284,6 +284,8 @@ fn serveConnectionInner(a: Allocator, io: std.Io, conn: std.Io.net.Stream, optio
     // 嗅探前 24 个字节而不消费：`peek` 会填充 reader 的缓冲区并保持 seek
     // 为零，因此 HTTP/1.1 路径将这些相同字节扫描为请求头，h2 路径则将
     // 它们作为连接前言排空（RFC 9113 §3.4）。
+    // 先等数据可读：只建连不发字节的客户端不应该无限期占住 worker。
+    if (!waitForInput(io, conn, reader, options.initial_timeout_ms)) return;
     const peeked = reader.peek(h2.h2_preface_len) catch |err| switch (err) {
         error.EndOfStream => return,
         else => return err,
@@ -291,8 +293,35 @@ fn serveConnectionInner(a: Allocator, io: std.Io, conn: std.Io.net.Stream, optio
     if (h2.isH2Preface(peeked)) {
         try h2.serve(a, reader, writer, options, peer);
     } else {
-        try serveHttp1(reader, writer, options, peer);
+        try serveHttp1(io, conn, reader, writer, options, peer);
     }
+}
+
+/// 等待连接上出现可读数据，最多 `timeout_ms` 毫秒。
+///
+/// `timeout_ms == 0` 表示不设上限，直接返回 true。读取缓冲里已有数据
+/// （pipelining 的下一个请求）时立即返回 true。超时或 poll 出错返回
+/// false，调用方据此关闭连接并释放 worker。
+fn waitForInput(io: std.Io, conn: ?std.Io.net.Stream, reader: *std.Io.Reader, timeout_ms: u32) bool {
+    _ = io;
+
+    if (timeout_ms == 0) return true;
+    if (reader.bufferedLen() > 0) return true;
+
+    const stream = conn orelse return true;
+
+    var poll_fds = [_]std.posix.pollfd{.{
+        .fd = stream.socket.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+
+    // poll 的毫秒参数是 i32，u32 配置钳制到可表示范围。
+    const poll_timeout: i32 = @intCast(@min(timeout_ms, std.math.maxInt(i32)));
+    const ready = std.posix.poll(&poll_fds, poll_timeout) catch return false;
+
+    // 对端已关闭或出错也算"可读"：交给 receiveHead 走正常关闭路径。
+    return ready > 0;
 }
 
 fn formatPeer(buf: []u8, address: std.Io.net.IpAddress) []const u8 {
@@ -328,6 +357,8 @@ fn responseReusable(response: Response) bool {
 /// 请求体通过请求自身的 reader 读取 —— 这是 std 状态机唯一允许的路径
 /// （`discardBody` 以此为前提）；改为读取裸 reader 会破坏状态机。
 fn serveHttp1(
+    io: std.Io,
+    conn: ?std.Io.net.Stream,
     reader: *std.Io.Reader,
     writer: *std.Io.Writer,
     options: Options,
@@ -342,6 +373,10 @@ fn serveHttp1(
         // 上一轮的请求与响应都从该 arena 分配；在读取下一轮请求头前回收，
         // 并保留已成长的容量，避免每个请求重新向 page_allocator 要页。
         _ = arena.reset(.retain_capacity);
+
+        // keep-alive 空闲：等不到下一个请求就关闭连接释放 worker。
+        // 空闲标签页正是 worker 被长期占用的主要来源。
+        if (!waitForInput(io, conn, reader, options.idle_timeout_ms)) return;
 
         var req = http_server.receiveHead() catch |err| switch (err) {
             // keep-alive 连接上客户端读完了响应并正常关闭：没有请求可读，
@@ -678,7 +713,7 @@ test "HTTP/1.1 keep-alive: 同一 reader 依次服务多个请求" {
         .listen = "",
         .handler = Handler.from(RecordingProbe, &probe),
     };
-    try serveHttp1(&reader, &writer, options, "");
+    try serveHttp1(std.testing.io, null, &reader, &writer, options, "");
     const written = writer.buffered();
 
     // 两个请求都被处理：POST 读完 body 后连接复用，GET 正常解析。
@@ -710,7 +745,7 @@ test "HTTP/1.1 keep-alive: 请求体截断返回 400 并结束连接" {
         .listen = "",
         .handler = Handler.from(RecordingProbe, &probe),
     };
-    try serveHttp1(&reader, &writer, options, "");
+    try serveHttp1(std.testing.io, null, &reader, &writer, options, "");
     try std.testing.expectEqual(@as(usize, 0), probe.calls);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "400 Bad Request") != null);
 }
@@ -839,3 +874,27 @@ const ProbeHandler = struct {
 };
 
 var probe_handler: ProbeHandler = .{};
+
+test "waitForInput：空闲超时返回 false，数据到达返回 true" {
+    const io = std.testing.io;
+
+    var pair = try TestSocketPair.init(io);
+    defer pair.deinit(io);
+
+    var read_buffer: [16]u8 = undefined;
+    var reader = pair.server.reader(io, &read_buffer);
+
+    // 对端不说话：超过 50ms 必须放弃等待。
+    try std.testing.expect(!waitForInput(io, pair.server, &reader.interface, 50));
+
+    // 对端写入后立即可读。
+    var write_buffer: [16]u8 = undefined;
+    var writer = pair.client.writer(io, &write_buffer);
+    try writer.interface.writeAll("x");
+    try writer.interface.flush();
+
+    try std.testing.expect(waitForInput(io, pair.server, &reader.interface, 500));
+
+    // 未设置超时（0）时直接放行，不阻塞。
+    try std.testing.expect(waitForInput(io, pair.server, &reader.interface, 0));
+}
