@@ -81,7 +81,24 @@ fn formatPeer(buf: []u8, address: std.Io.net.IpAddress) []const u8 {
     return text;
 }
 
-/// HTTP/1.1 路径：一个 `std.http.Server` 连接生命周期。
+/// 响应能否让同一连接继续服务下一个请求。
+///
+/// 状态 >= 400 与拉取式流式响应都让 `respondBytes`/`respondStreaming`
+/// 发出 `connection: close`，因此连接不可复用。
+fn responseReusable(response: Response) bool {
+    return response.status < 400 and switch (response.body) {
+        .stream => false,
+        else => true,
+    };
+}
+
+/// HTTP/1.1 路径：一条连接上串行服务多个请求（keep-alive）。
+///
+/// 循环在以下任一条件成立时结束，随后连接关闭：
+/// - 客户端请求 `connection: close`（`req.head.keep_alive` 为假）；
+/// - 响应不能复用连接：状态 >= 400 或响应体是拉取式流（这两种情况
+///   都已向客户端发出 `connection: close`）；
+/// - 客户端正常关闭空闲连接（`error.HttpConnectionClosing`）。
 ///
 /// 请求体通过请求自身的 reader 读取 —— 这是 std 状态机唯一允许的路径
 /// （`discardBody` 以此为前提）；改为读取裸 reader 会破坏状态机。
@@ -92,82 +109,103 @@ fn serveHttp1(
     peer: []const u8,
 ) !void {
     var http_server = std.http.Server.init(reader, writer);
-    var req = http_server.receiveHead() catch |err| {
-        // 请求行或请求头格式错误（未知方法、语法错误）：
-        // 返回 400 并关闭连接，而不是无声地断开。
-        writer.print("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", .{}) catch {};
-        writer.flush() catch {};
-        return err;
-    };
-
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const arena_allocator = arena.allocator();
 
-    // 在读取请求体前复制 method/path/headers：`readerExpectNone` 会复用
-    // 缓冲区，从而使 `Head` 内的字符串失效。这些必须是*副本* —— 指向
-    // 请求头缓冲区的切片会在请求体 reader 重新填充时被覆盖，导致大型
-    // POST 的路径变成垃圾数据（表现为莫名其妙的 404）。
-    const target = req.head.target;
-    const method = try arena_allocator.dupe(u8, @tagName(req.head.method));
-    const path = try arena_allocator.dupe(u8, stripTarget(target));
-    const query = try arena_allocator.dupe(u8, queryOf(target));
+    while (true) {
+        // 上一轮的请求与响应都从该 arena 分配；在读取下一轮请求头前回收，
+        // 并保留已成长的容量，避免每个请求重新向 page_allocator 要页。
+        _ = arena.reset(.retain_capacity);
 
-    var hdrs: std.ArrayListUnmanaged(Header) = .empty;
-    var header_iterator = req.iterateHeaders();
-    while (header_iterator.next()) |header| {
-        try hdrs.append(arena_allocator, .{
-            .name = try arena_allocator.dupe(u8, header.name),
-            .value = try arena_allocator.dupe(u8, header.value),
-        });
+        var req = http_server.receiveHead() catch |err| switch (err) {
+            // keep-alive 连接上客户端读完了响应并正常关闭：没有请求可读，
+            // 不是协议错误，直接结束而不是回 400。
+            error.HttpConnectionClosing => return,
+            // 只有解析类错误才值得回 400。std 把所有请求头解析失败
+            // （未知方法、超长头部）都归并为 `HttpHeadersInvalid`；
+            // 读取失败与请求头被截断说明连接已经坏了，再写只会把
+            // 垃圾响应发给一个死连接。
+            error.HttpHeadersInvalid => {
+                writer.print("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", .{}) catch {};
+                writer.flush() catch {};
+                return err;
+            },
+            else => return err,
+        };
+
+        // 在读取请求体前复制 method/path/headers：`readerExpectNone` 会复用
+        // 缓冲区，从而使 `Head` 内的字符串失效。这些必须是*副本* —— 指向
+        // 请求头缓冲区的切片会在请求体 reader 重新填充时被覆盖，导致大型
+        // POST 的路径变成垃圾数据（表现为莫名其妙的 404）。
+        const target = req.head.target;
+        const method = try arena_allocator.dupe(u8, @tagName(req.head.method));
+        const path = try arena_allocator.dupe(u8, stripTarget(target));
+        const query = try arena_allocator.dupe(u8, queryOf(target));
+
+        var hdrs: std.ArrayListUnmanaged(Header) = .empty;
+        var header_iterator = req.iterateHeaders();
+        while (header_iterator.next()) |header| {
+            try hdrs.append(arena_allocator, .{
+                .name = try arena_allocator.dupe(u8, header.name),
+                .value = try arena_allocator.dupe(u8, header.value),
+            });
+        }
+
+        const body = readBody(&req, arena_allocator, options.max_body_bytes) catch |err| switch (err) {
+            error.payload_too_large => {
+                try respondBytes(&req, arena_allocator, .{
+                    .status = 413,
+                    .content_type = "application/json",
+                    .body = .{ .bytes = "{\"code\":\"payload_too_large\",\"message\":\"request body too large\"}" },
+                });
+                return;
+            },
+            error.unexpected_eof => {
+                try respondBytes(&req, arena_allocator, .{
+                    .status = 400,
+                    .content_type = "application/json",
+                    .body = .{ .bytes = "{\"code\":\"bad_request\",\"message\":\"request body truncated\"}" },
+                });
+                return;
+            },
+            else => return err,
+        };
+
+        const request = Request{
+            .method = method,
+            .path = path,
+            .query = query,
+            .headers = hdrs.items,
+            .body = body,
+            .peer = peer,
+        };
+
+        const response = options.handler.handle(arena_allocator, request) catch |err| {
+            // 处理器泄漏了未转换的错误：返回 500 错误信封，而不是断开 socket。
+            var buf: [256]u8 = undefined;
+            const body500 = std.fmt.bufPrint(
+                &buf,
+                "{{\"code\":\"internal\",\"message\":\"{s}\"}}",
+                .{@errorName(err)},
+            ) catch "{\"code\":\"internal\"}";
+            try respondBytes(&req, arena_allocator, .{
+                .status = 500,
+                .content_type = "application/json",
+                .body = .{ .bytes = body500 },
+            });
+            return;
+        };
+
+        const persistent = responseReusable(response);
+        try writeResponse(&req, arena_allocator, response);
+        // 客户端请求了 `connection: close`，或响应不可复用连接：结束循环，
+        // 连接由 `serveConnection` 关闭。
+        // 第三个条件是 std 的权威判定：`respond` 丢弃未读请求体失败时它会
+        // 发 `connection: close` 并把 reader 置为 `.closing`，此时继续循环
+        // 会在一个已经宣告关闭的连接上再读一次。
+        if (!req.head.keep_alive or !persistent or http_server.reader.state != .ready) return;
     }
-
-    const body = readBody(&req, arena_allocator, options.max_body_bytes) catch |err| switch (err) {
-        error.payload_too_large => {
-            try respondBytes(&req, arena_allocator, .{
-                .status = 413,
-                .content_type = "application/json",
-                .body = .{ .bytes = "{\"code\":\"payload_too_large\",\"message\":\"request body too large\"}" },
-            });
-            return;
-        },
-        error.unexpected_eof => {
-            try respondBytes(&req, arena_allocator, .{
-                .status = 400,
-                .content_type = "application/json",
-                .body = .{ .bytes = "{\"code\":\"bad_request\",\"message\":\"request body truncated\"}" },
-            });
-            return;
-        },
-        else => return err,
-    };
-
-    const request = Request{
-        .method = method,
-        .path = path,
-        .query = query,
-        .headers = hdrs.items,
-        .body = body,
-        .peer = peer,
-    };
-
-    const response = options.handler.handle(arena_allocator, request) catch |err| {
-        // 处理器泄漏了未转换的错误：返回 500 错误信封，而不是断开 socket。
-        var buf: [256]u8 = undefined;
-        const body500 = std.fmt.bufPrint(
-            &buf,
-            "{{\"code\":\"internal\",\"message\":\"{s}\"}}",
-            .{@errorName(err)},
-        ) catch "{\"code\":\"internal\"}";
-        try respondBytes(&req, arena_allocator, .{
-            .status = 500,
-            .content_type = "application/json",
-            .body = .{ .bytes = body500 },
-        });
-        return;
-    };
-
-    try writeResponse(&req, arena_allocator, response);
 }
 
 /// 将整个请求体读入 `arena`，上限为 `max_bytes`。
@@ -175,30 +213,33 @@ fn serveHttp1(
 /// 声明长度已超过上限时，在分配前返回 `error.PayloadTooLarge`，因此超大
 /// 请求的客户端无法强制触发其所要求的分配。
 fn readBody(req: *std.http.Server.Request, arena: Allocator, max_bytes: usize) ![]const u8 {
+    // 有 content-length 时精确读声明长度：读到流结束会把同一连接上的
+    // 下一个请求字节吃进来（keep-alive 下表现为下一个请求变成 400）。
     if (req.head.content_length) |declared| {
         if (declared > max_bytes) return error.payload_too_large;
+        const body_reader = try req.readerExpectContinue(&.{});
+        const body = try arena.alloc(u8, declared);
+        var filled: usize = 0;
+        while (filled < declared) {
+            // `readSliceShort` 在正常 EOF 时返回 0，不会返回错误；因此这里的
+            // 错误一律是真实的读取失败，必须上抛而不是当成流结束。
+            const read = try body_reader.readSliceShort(body[filled..]);
+            if (read == 0) return error.unexpected_eof;
+            filled += read;
+        }
+        return body;
     }
-    if (req.head.transfer_encoding == .none and
-        (req.head.content_length == null or req.head.content_length.? == 0))
-    {
-        return &.{};
-    }
+    if (req.head.transfer_encoding == .none) return &.{};
 
+    // chunked：没有 content-length，只能读到流结束为止。
     const body_reader = try req.readerExpectContinue(&.{});
     var body: std.ArrayListUnmanaged(u8) = .empty;
     var chunk: [4096]u8 = undefined;
     while (true) {
-        // `readSliceShort` 在正常 EOF 时返回 0，不会返回错误；因此这里的
-        // 错误一律是真实的读取失败，必须上抛而不是当成流结束。
         const read = try body_reader.readSliceShort(&chunk);
         if (read == 0) break;
         if (body.items.len + read > max_bytes) return error.payload_too_large;
         try body.appendSlice(arena, chunk[0..read]);
-    }
-    // 声明了长度却提前结束，说明连接被截断；不能把半个请求体交给处理器。
-    // chunked 编码没有 content-length，跳过该检查。
-    if (req.head.content_length) |declared| {
-        if (body.items.len != declared) return error.unexpected_eof;
     }
     return body.items;
 }
@@ -350,4 +391,101 @@ test "从路径中分离查询串与片段" {
     try std.testing.expectEqualStrings("full=1", queryOf("/resource/abc?full=1"));
     try std.testing.expectEqualStrings("", queryOf("/resource/abc"));
     try std.testing.expectEqualStrings("a=1", queryOf("/x?a=1#frag"));
+}
+
+test "响应决定连接是否可复用" {
+    try std.testing.expect(responseReusable(.{ .status = 200, .body = .{ .bytes = "ok" } }));
+    try std.testing.expect(!responseReusable(.{ .status = 500, .body = .{ .bytes = "boom" } }));
+    try std.testing.expect(!responseReusable(.{ .status = 413, .body = .empty }));
+    try std.testing.expect(responseReusable(.{ .status = 200, .body = .empty }));
+    const probe: protocol.ByteStream = undefined;
+    try std.testing.expect(!responseReusable(.{ .status = 200, .body = .{ .stream = probe } }));
+}
+
+const RecordingProbe = struct {
+    calls: usize = 0,
+    method_buf: [16]u8 = undefined,
+    path_buf: [64]u8 = undefined,
+    body_buf: [64]u8 = undefined,
+    last_method: []const u8 = "",
+    last_path: []const u8 = "",
+    last_body: []const u8 = "",
+
+    first_body_buf: [64]u8 = undefined,
+    first_body: []const u8 = "",
+
+    pub fn handle(self: *RecordingProbe, a: Allocator, request: Request) anyerror!Response {
+        // 拷进探测结构自己的缓冲区：请求字符串只在本次 handle 期间有效，
+        // 连接循环会在下一轮请求前 reset 请求 arena。
+        _ = a;
+        self.calls += 1;
+        if (self.calls == 1) {
+            const blen0 = @min(request.body.len, self.first_body_buf.len);
+            @memcpy(self.first_body_buf[0..blen0], request.body[0..blen0]);
+            self.first_body = self.first_body_buf[0..blen0];
+        }
+        const mlen = @min(request.method.len, self.method_buf.len);
+        @memcpy(self.method_buf[0..mlen], request.method[0..mlen]);
+        self.last_method = self.method_buf[0..mlen];
+        const plen = @min(request.path.len, self.path_buf.len);
+        @memcpy(self.path_buf[0..plen], request.path[0..plen]);
+        self.last_path = self.path_buf[0..plen];
+        const blen = @min(request.body.len, self.body_buf.len);
+        @memcpy(self.body_buf[0..blen], request.body[0..blen]);
+        self.last_body = self.body_buf[0..blen];
+        return .{ .status = 200, .content_type = "application/json", .body = .{ .bytes = "{}" } };
+    }
+};
+
+// keep-alive 的进程内回归测试：请求字节预先放在固定 reader 里，
+// 不需要 socket（`std.testing.io` 的 Threaded 实现在测试里做 socket
+// 会话会死锁）。
+test "HTTP/1.1 keep-alive: 同一 reader 依次服务多个请求" {
+    const input =
+        "POST /submit HTTP/1.1\r\nhost: h\r\ncontent-length: 14\r\n\r\n{\"hello\":true}" ++
+        "GET /ping HTTP/1.1\r\nhost: h\r\n\r\n";
+    var reader: std.Io.Reader = .fixed(input);
+    var out: [8192]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&out);
+
+    var probe: RecordingProbe = .{};
+    const options = Options{
+        .listen = "",
+        .handler = Handler.from(RecordingProbe, &probe),
+    };
+    try serveHttp1(&reader, &writer, options, "");
+    const written = writer.buffered();
+
+    // 两个请求都被处理：POST 读完 body 后连接复用，GET 正常解析。
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expectEqualStrings("{\"hello\":true}", probe.first_body);
+    try std.testing.expectEqualStrings("GET", probe.last_method);
+    try std.testing.expectEqualStrings("/ping", probe.last_path);
+    try std.testing.expectEqualStrings("", probe.last_body);
+    var count_200: usize = 0;
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, written, scan, "200 OK")) |pos| {
+        count_200 += 1;
+        scan = pos + 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), count_200);
+    // 中间不得出现 400：上一个请求体被精确读取，没有吃掉下一个请求。
+    try std.testing.expect(std.mem.indexOf(u8, written, "400 Bad Request") == null);
+}
+
+test "HTTP/1.1 keep-alive: 请求体截断返回 400 并结束连接" {
+    const input =
+        "POST /submit HTTP/1.1\r\nhost: h\r\ncontent-length: 20\r\n\r\n{\"hello\":tru";
+    var reader: std.Io.Reader = .fixed(input);
+    var out: [8192]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&out);
+
+    var probe: RecordingProbe = .{};
+    const options = Options{
+        .listen = "",
+        .handler = Handler.from(RecordingProbe, &probe),
+    };
+    try serveHttp1(&reader, &writer, options, "");
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "400 Bad Request") != null);
 }
