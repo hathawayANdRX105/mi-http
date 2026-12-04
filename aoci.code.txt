@@ -11,4 +11,4 @@ build.zig.zon[XV7T]: F:声明 mi_http 包身份、Zig 版本与 httpx 锁定依�
 ===/<repository>/src/===
 http2.zig[MN8M]: F:在 httpx 协议引擎上实现 h2c 连接、请求投影与完整字节响应 | R:code:src/protocol.zig,code:src/serve.zig,code:build.zig.zon | A:serve,isH2Preface | S:读取必须经过连接 reader 以保留嗅探字节；每次 readVec 只取部分数据以避免握手死锁；流式响应返回 501 并关闭调用方流
 protocol.zig[CN5S]: F:定义请求、响应、处理器与拉取式响应流的通用词汇 | R:code:src/serve.zig,code:src/http2.zig | A:Handler,ByteStream,Request,Response | S:请求字符串仅在 Handler 调用期间有效；ByteStream 块在下次拉取前有效
-serve.zig[RN6M]: F:实现 HTTP/1.1 与 h2c 的监听、协议嗅探、请求解码和响应写入 | R:code:src/protocol.zig,code:src/http2.zig | A:run,parseListen | S:每连接一个 worker；请求体超过上限在处理器运行前返回 413；流式响应在 h1 立即 flush
+serve.zig[RN6L]: F:实现 HTTP/1.1 keep-alive 连接循环与 h2c 桥接、协议嗅探、请求解码和响应写入 | R:code:src/protocol.zig,code:src/http2.zig | A:run,parseListen,serveHttp1,responseReusable | S:每连接一个 worker 线程；循环结束条件：客户端 connection: close、响应 ≥400 或流式、HttpConnectionClosing、或 std 未回到 ready；仅 HttpHeadersInvalid 回 400；请求体按 content-length 精确读，读到流结束会吃进下一请求；超上限先回 413；流式 h1 立即 flush，h2 返 501
