@@ -15,6 +15,11 @@
 - HTTP/1.1：keep-alive、请求体上限、流式响应
 - HTTP/2：h2c prior knowledge、多路复用、完整字节响应
 - HTTP/2 流式响应当前返回 501，并关闭调用方响应流
+- 固定 worker 池（默认 CPU 数、上限 16）服务连接；已接受连接进入有界
+  等待队列（默认 64），超过 `workers + queue_capacity` 的连接立即收到
+  503 并关闭，线程数与在册连接数都有硬上限
+- 中间件用数组管线：`Pipeline{ .stages = &.{ Stage.from(A, &a), Stage.from(B, &b) }, .terminal = handler }`
+  按数组顺序执行，前级可改请求或短路；一次 for 循环、无每请求分配、无洋葱递归
 
 ## 构建
 
