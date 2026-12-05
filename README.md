@@ -5,7 +5,8 @@
 - 对外模块：`http_serve`
 - 包名：`mi_http`
 - 最低 Zig：0.17.1
-- 依赖：std 与锁定版本的 httpx（仅 HTTP/2 协议引擎）
+- 依赖：std 与锁定版本的 httpx（仅 HTTP/2 协议引擎；服务端桥接
+  `src/h2_server.zig` 改编自 httpx 并本地维护，见 NOTICE.md）
 
 调用方通过 `Handler` 注入请求处理逻辑。库负责监听、协议嗅探、请求解码、
 响应写入与连接生命周期，不包含路由、认证或存储逻辑。
@@ -13,8 +14,7 @@
 ## 能力
 
 - HTTP/1.1：keep-alive、请求体上限、流式响应
-- HTTP/2：h2c prior knowledge、多路复用、完整字节响应
-- HTTP/2 流式响应当前返回 501，并关闭调用方响应流
+- HTTP/2：h2c prior knowledge、多路复用、流式响应（SSE 等）
 - 固定 worker 池（默认 CPU 数、上限 16）服务连接；已接受连接进入有界
   等待队列（默认 64），超过 `workers + queue_capacity` 的连接立即收到
   503 并关闭，线程数与在册连接数都有硬上限
