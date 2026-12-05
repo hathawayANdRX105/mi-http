@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-03T07:49:41Z",
-  "updated_at": "2026-12-05T08:50:37Z",
+  "updated_at": "2026-12-05T10:04:05Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -21,17 +21,23 @@
       "size": 14464,
       "normalized_sha256": "abcec6ea00ba0ad5a7bf1710443bab149915e38d67ebe1d1ae2e13cab5e54759"
     },
+    "NOTICE.md": {
+      "role": "index",
+      "sha256": "50a4db98200c7c306395a5d7297411a225aad0d79520e539d1367ed01363b1ee",
+      "size": 1425,
+      "normalized_sha256": "50a4db98200c7c306395a5d7297411a225aad0d79520e539d1367ed01363b1ee"
+    },
     "README.md": {
       "role": "index",
-      "sha256": "38aa6a8973bfd2c8dd87e5f6816d11b948f9549ba79e8a2cb04ecd451e921730",
-      "size": 1265,
-      "normalized_sha256": "38aa6a8973bfd2c8dd87e5f6816d11b948f9549ba79e8a2cb04ecd451e921730"
+      "sha256": "1abe7e1d501c07f277a4b90d4d7837a4e05a18d6265fb8e12b341b23f9664107",
+      "size": 1292,
+      "normalized_sha256": "1abe7e1d501c07f277a4b90d4d7837a4e05a18d6265fb8e12b341b23f9664107"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "4049586989e742aa04e792bfb6201905801dfa507dee43c627d43f8b22bf7eef",
-      "size": 2567,
-      "normalized_sha256": "4049586989e742aa04e792bfb6201905801dfa507dee43c627d43f8b22bf7eef"
+      "sha256": "93b31d8a1ca0c4207ef14162e69135fbb3e2c6ad81ef5d6f48dd9f6024afa9b9",
+      "size": 3294,
+      "normalized_sha256": "93b31d8a1ca0c4207ef14162e69135fbb3e2c6ad81ef5d6f48dd9f6024afa9b9"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -57,11 +63,17 @@
       "size": 601,
       "normalized_sha256": "8c02371e436c7a849c5b35eb7952d98efc5b2459737b8caeb77be57c753f97d1"
     },
+    "src/h2_server.zig": {
+      "role": "index",
+      "sha256": "bf9ac9b0a6f9f9670e7ec48736f3d0e9c5b3e731ab624beae9dc23549b51600b",
+      "size": 16537,
+      "normalized_sha256": "bf9ac9b0a6f9f9670e7ec48736f3d0e9c5b3e731ab624beae9dc23549b51600b"
+    },
     "src/http2.zig": {
       "role": "index",
-      "sha256": "fd8063eb126c2735c76d957fc2f0bcf098b3d87f71379d763e4f5b9838243bec",
-      "size": 9677,
-      "normalized_sha256": "fd8063eb126c2735c76d957fc2f0bcf098b3d87f71379d763e4f5b9838243bec"
+      "sha256": "436b0c62c38a7a2f587c017d3f2f5b04585e7fe4796f749f631b178b0715b173",
+      "size": 7471,
+      "normalized_sha256": "436b0c62c38a7a2f587c017d3f2f5b04585e7fe4796f749f631b178b0715b173"
     },
     "src/protocol.zig": {
       "role": "index",
