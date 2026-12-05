@@ -28,47 +28,147 @@ pub const StageResult = protocol.StageResult;
 pub const Pipeline = protocol.Pipeline;
 pub const Options = protocol.Options;
 
-/// 绑定 `options.listen`，应答连接直到进程停止。
+/// 可停止的服务句柄。
+///
+/// `start` 绑定监听并启动 worker 后返回；`serve` 阻塞跑接受循环。
+/// `stop(drain_ms)` 可从任意线程调用：先关闭监听让 accept 返回，再给在册
+/// 连接 drain_ms 时间自然结束，到期强制 shutdown 剩余连接。
+pub const Server = struct {
+    allocator: Allocator,
+    io: std.Io,
+    listener: std.Io.net.Server,
+    listener_fd: std.posix.socket_t,
+    pool: Pool,
+    options: Options,
+    /// 只有 max_streams > 0 时才分配；deinit 负责释放。
+    stream_budget: ?*protocol.StreamBudget,
+    /// 接受循环是否仍在运行；stop 置 false 后 accept 错误不再上抛。
+    running: std.atomic.Value(bool) = .init(true),
+
+    /// 阻塞跑接受循环直到 `stop`。
+    ///
+    /// accept 前先 poll 监听 fd（超时 `accept_poll_interval_ms`），
+    /// 因此 stop 只需置位 running，循环在至多一个周期后退出，
+    /// 监听 fd 只在 `deinit` 关闭。
+    pub fn serve(self: *Server) !void {
+        while (true) {
+            if (!self.running.load(.acquire)) return;
+
+            var poll_fds = [_]std.posix.pollfd{.{
+                .fd = self.listener_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&poll_fds, accept_poll_interval_ms) catch |err| {
+                if (!self.running.load(.acquire)) return;
+                return err;
+            };
+
+            if (ready == 0) continue;
+
+            const conn = self.listener.accept(self.io) catch |err| {
+                if (!self.running.load(.acquire)) return;
+                return err;
+            };
+
+            if (!self.pool.tryAcquire()) {
+                refuse(self.io, conn);
+                continue;
+            }
+
+            self.pool.post(Connection{ .stream = conn, .options = self.options }) catch {
+                // 队列只在关闭后才会拒绝；此时进程即将退出，直接关连接。
+                self.pool.release();
+                conn.close(self.io);
+            };
+        }
+    }
+
+    /// 停止接受新连接并等待在册连接结束。
+    ///
+    /// `drain_ms` 为 0 表示立即强制关闭所有在册连接。重复调用是幂等的。
+    pub fn stop(self: *Server, drain_ms: u64) void {
+        if (!self.running.swap(false, .acq_rel)) return;
+
+        const deadline = std.Io.Timestamp.now(self.io, .awake);
+
+        while (self.pool.inFlight() > 0) {
+            const now = std.Io.Timestamp.now(self.io, .awake);
+            const elapsed_ms = @divTrunc(now.nanoseconds - deadline.nanoseconds, std.time.ns_per_ms);
+            if (elapsed_ms >= @as(i96, @intCast(drain_ms))) break;
+            std.Io.sleep(self.io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .awake) catch {};
+        }
+
+        // 到期仍未结束的连接强制 shutdown：worker 的阻塞读写会返回，
+        // 随后走正常关闭路径释放名额。
+        if (self.pool.inFlight() > 0) self.pool.shutdownActive();
+    }
+
+    /// 释放 listener 与连接池；只能在 `serve` 返回后调用。
+    pub fn deinit(self: *Server) void {
+        self.listener.deinit(self.io);
+        self.pool.deinit();
+        if (self.stream_budget) |budget| self.allocator.destroy(budget);
+        self.allocator.destroy(self);
+    }
+};
+
+/// 绑定监听并启动 worker，返回可停止的句柄。
+pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
+    const addr = try parseListen(options.listen);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    errdefer listener.deinit(io);
+
+    const workers = resolveWorkerCount(options.workers);
+
+    var stream_budget: ?*protocol.StreamBudget = null;
+    if (options.max_streams > 0) {
+        const budget = try a.create(protocol.StreamBudget);
+        budget.* = .{ .limit = options.max_streams };
+        stream_budget = budget;
+    }
+    errdefer if (stream_budget) |budget| a.destroy(budget);
+
+    var effective_options = options;
+    effective_options.stream_budget = stream_budget;
+
+    var server = try a.create(Server);
+    errdefer a.destroy(server);
+
+    server.* = .{
+        .allocator = a,
+        .io = io,
+        .listener = listener,
+        .listener_fd = listener.socket.handle,
+        .pool = try Pool.init(a, io, workers, options.queue_capacity),
+        .options = effective_options,
+        .stream_budget = stream_budget,
+    };
+
+    // 失败时由 errdefer 链负责：pool.deinit 会 close 并 join 已启动的
+    // worker，随后 listener/budget/server 依声明逆序释放。不要在 catch
+    // 里重复清理，否则会二次释放。
+    errdefer server.pool.deinit();
+    try server.pool.start();
+
+    return server;
+}
+
+/// 绑定 `options.listen`，应答连接直到进程停止；等价于 start + serve。
 ///
 /// 固定数量的 worker 线程从接受循环领取连接，一条连接独占一个 worker
 /// 直到关闭。已接受的连接最多 `workers + queue_capacity` 条在册：
 /// 超过 worker 数的部分在有界 FIFO 队列里等待，再超出的连接立即收到
 /// 503 并关闭，因此线程数与在册连接数都有硬上限。
 pub fn run(a: Allocator, io: std.Io, options: Options) !void {
-    const addr = try parseListen(options.listen);
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
+    const server = try start(a, io, options);
+    defer server.deinit();
 
-    const workers = resolveWorkerCount(options.workers);
-
-    // 流预算由 run 持有，连接线程通过 Options 指针共享；run 不返回，
-    // 因此 budget 的生命周期覆盖整个服务期。
-    var stream_budget = protocol.StreamBudget{ .limit = options.max_streams };
-    var effective_options = options;
-    if (options.max_streams > 0) effective_options.stream_budget = &stream_budget;
-
-    var pool = try Pool.init(a, io, workers, options.queue_capacity);
-    defer pool.deinit();
-
-    // spawn 失败时已启动的 worker 由 deinit 收尾，这里上抛让调用方
-    // 决定是否终止，而不是带着空池假装在服务。
-    try pool.start();
-
-    while (true) {
-        const conn = try listener.accept(io);
-
-        if (!pool.tryAcquire()) {
-            refuse(io, conn);
-            continue;
-        }
-
-        pool.post(Connection{ .stream = conn, .options = effective_options }) catch {
-            // 队列只在关闭后才会拒绝；此时进程即将退出，直接关连接。
-            pool.release();
-            conn.close(io);
-        };
-    }
+    try server.serve();
 }
+
+/// 接受循环检查停止标志的周期（毫秒）。
+const accept_poll_interval_ms: i32 = 100;
 
 /// 自动 worker 数的硬上限，避免大核数机器上默认值过高。
 const max_auto_workers: usize = 16;
@@ -207,6 +307,12 @@ const Connection = struct {
     options: Options,
 };
 
+/// 服务中的连接与它的稳定身份。
+const ActiveConnection = struct {
+    id: u64,
+    stream: std.Io.net.Stream,
+};
+
 /// 固定 worker 池：N 个线程消费一条 FIFO 队列。入队前必须先
 /// `tryAcquire` 拿到名额，名额数 = worker 数 + `queue_capacity`，
 /// 因此队列长度有上限、不接受超额连接。
@@ -229,6 +335,13 @@ const Pool = struct {
     queue: std.ArrayListUnmanaged(Connection) = .empty,
     /// 队列头索引，出队 O(1)；队列空时整体回收。
     queue_head: usize = 0,
+    /// 正在被 worker 服务的连接，用于停机时强制 shutdown。id 单调递增，
+    /// 避免 fd 复用后按 handle 误删。
+    active: std.ArrayListUnmanaged(ActiveConnection) = .empty,
+    /// 下一个 active 连接的稳定 id。
+    next_active_id: u64 = 0,
+    /// 在册连接总数（worker 数 + 队列容量），用于计算 inFlight。
+    total_permits: usize,
     /// worker 线程句柄，deinit 逐个 join 后才释放队列内存。
     threads: std.ArrayListUnmanaged(std.Thread) = .empty,
     /// 置位后 worker 从 pop 收到 error.Closed 并退出。
@@ -243,6 +356,7 @@ const Pool = struct {
             .io = io,
             .worker_count = worker_count,
             .permits = permits,
+            .total_permits = permits,
         };
     }
 
@@ -257,6 +371,31 @@ const Pool = struct {
         for (self.threads.items) |t| t.join();
         self.allocator.free(self.threads.allocatedSlice());
         self.allocator.free(self.queue.allocatedSlice());
+        self.allocator.free(self.active.allocatedSlice());
+    }
+
+    /// 当前在册（排队 + 服务中）的连接数。
+    fn inFlight(self: *Pool) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        return self.total_permits - self.permits;
+    }
+
+    /// 停机到期：shutdown 所有排队与服务中的连接。
+    ///
+    /// 用 shutdown 而不是 close，避免与 worker 自己的 close 竞争导致
+    /// 两次 close 同一个 fd。
+    fn shutdownActive(self: *Pool) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        for (self.queue.items[self.queue_head..]) |conn| {
+            conn.stream.shutdown(self.io, .both) catch {};
+        }
+        for (self.active.items) |entry| {
+            entry.stream.shutdown(self.io, .both) catch {};
+        }
     }
 
     fn start(self: *Pool) !void {
@@ -336,7 +475,12 @@ const Pool = struct {
         self.not_empty.signal(self.io);
     }
 
-    fn pop(self: *Pool) PopError!Connection {
+    const Popped = struct {
+        conn: Connection,
+        active_id: u64,
+    };
+
+    fn pop(self: *Pool) PopError!Popped {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -357,13 +501,34 @@ const Pool = struct {
             self.queue_head = 0;
         }
 
-        return conn;
+        // 在锁内置入 active：出队与登记之间不能留空窗，否则停机时
+        // shutdownActive 看不到这条连接。
+        const active_id = self.next_active_id;
+        self.next_active_id += 1;
+        self.active.append(self.allocator, .{ .id = active_id, .stream = conn.stream }) catch {
+            // 登记失败时连接不能进入服务，否则停机永远无法强制关闭它。
+            conn.stream.close(self.io);
+            self.permits += 1;
+            return error.Closed;
+        };
+
+        return .{ .conn = conn, .active_id = active_id };
     }
 
     fn workerMain(self: *Pool) void {
         while (true) {
-            const conn = self.pop() catch return;
-            serveConnection(self.allocator, self.io, conn.stream, conn.options);
+            const popped = self.pop() catch return;
+            serveConnection(self.allocator, self.io, popped.conn.stream, popped.conn.options);
+
+            self.mutex.lockUncancelable(self.io);
+            for (self.active.items, 0..) |entry, index| {
+                if (entry.id == popped.active_id) {
+                    _ = self.active.swapRemove(index);
+                    break;
+                }
+            }
+            self.mutex.unlock(self.io);
+
             self.release();
         }
     }
@@ -721,8 +886,8 @@ fn stripTarget(target: []const u8) []const u8 {
 
 /// 不含 `?` 和片段的原始查询串。
 fn queryOf(target: []const u8) []const u8 {
-    const start = std.mem.indexOfScalar(u8, target, '?') orelse return "";
-    const rest = target[start + 1 ..];
+    const query_start = std.mem.indexOfScalar(u8, target, '?') orelse return "";
+    const rest = target[query_start + 1 ..];
     if (std.mem.indexOfScalar(u8, rest, '#')) |hash| return rest[0..hash];
     return rest;
 }
@@ -783,6 +948,13 @@ test "响应决定连接是否可复用" {
     const probe: protocol.ByteStream = undefined;
     try std.testing.expect(!responseReusable(.{ .status = 200, .body = .{ .stream = probe } }));
 }
+
+/// 测试用接受循环线程：serve 的错误由测试忽略。
+const ServeThread = struct {
+    fn run(server: *Server) void {
+        server.serve() catch {};
+    }
+};
 
 const RecordingProbe = struct {
     calls: usize = 0,
@@ -946,7 +1118,7 @@ test "池：入队与出队保持顺序，close 关闭排队连接" {
     try std.testing.expectEqual(@as(usize, 1), pool.queue.items.len);
 
     const got = try pool.pop();
-    try std.testing.expectEqual(pair.server.socket.handle, got.stream.socket.handle);
+    try std.testing.expectEqual(pair.server.socket.handle, got.conn.stream.socket.handle);
     try std.testing.expectEqual(@as(usize, pool.queue.items.len), pool.queue_head);
 
     // close 必须关闭排队连接的 socket：对端读到 EOF 而不是继续挂着。
@@ -1059,4 +1231,65 @@ test "DeadlineWriter：正常写入与对端不读时超时" {
         };
     }
     try std.testing.expect(failed);
+}
+
+test "stop：关闭监听、drain 在册连接并返回" {
+    const io = std.testing.io;
+
+    var handler_state: ProbeHandler = .{};
+    const options = Options{
+        .listen = "127.0.0.1:39521",
+        .handler = Handler.from(ProbeHandler, &handler_state),
+        .workers = 2,
+    };
+
+    const server = try start(std.testing.allocator, io, options);
+    defer server.deinit();
+
+    const serve_thread = try std.Thread.spawn(.{}, ServeThread.run, .{server});
+    defer serve_thread.join();
+
+    // 建一条 keep-alive 连接并完成一次请求，让它处于空闲在册状态。
+    const addr = std.Io.net.IpAddress{ .ip4 = try std.Io.net.Ip4Address.parse("127.0.0.1", 39521) };
+    var conn = try addr.connect(io, .{ .mode = .stream });
+    defer conn.close(io);
+
+    var wbuf: [256]u8 = undefined;
+    var wr = conn.writer(io, &wbuf);
+    try wr.interface.writeAll("GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+    try wr.interface.flush();
+
+    var rbuf: [512]u8 = undefined;
+    var rd = conn.reader(io, &rbuf);
+    _ = try rd.interface.readSliceShort(&rbuf);
+
+    // stop 应让 serve 退出，drain 后强制 shutdown 空闲连接。
+    const started = std.Io.Timestamp.now(io, .awake);
+    server.stop(30);
+    const elapsed_ms = @divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds - started.nanoseconds, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 2000);
+
+    // 幂等：第二次 stop 直接返回。
+    server.stop(30);
+}
+
+test "stop：drain 到期强制 shutdown 在册连接" {
+    const io = std.testing.io;
+
+    var pair = try TestSocketPair.init(io);
+    defer pair.deinit(io);
+
+    var pool = try Pool.init(std.testing.allocator, io, 1, 1);
+    defer pool.deinit();
+
+    _ = pool.tryAcquire();
+    try pool.post(.{ .stream = pair.server, .options = .{ .listen = "", .handler = Handler.from(ProbeHandler, &probe_handler) } });
+
+    // 连接在队列里：shutdownActive 必须让它对端读到 EOF。
+    try std.testing.expectEqual(@as(usize, 1), pool.inFlight());
+    pool.shutdownActive();
+
+    var read_buffer: [4]u8 = undefined;
+    var reader = pair.client.reader(io, &read_buffer);
+    try std.testing.expectEqual(@as(usize, 0), try reader.interface.readSliceShort(&read_buffer));
 }
