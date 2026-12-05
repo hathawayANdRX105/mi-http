@@ -110,12 +110,14 @@ fn refuse(io: std.Io, conn: std.Io.net.Stream) void {
 /// `MSG_DONTWAIT` 发送，超时返回 `error.WriteFailed`（std 的 Writer 错误
 /// 集只有这一种）。
 const DeadlineWriter = struct {
+    io: std.Io,
     socket: std.posix.socket_t,
     timeout_ms: u32,
     interface: std.Io.Writer,
 
-    fn init(socket: std.posix.socket_t, buffer: []u8, timeout_ms: u32) DeadlineWriter {
+    fn init(io: std.Io, socket: std.posix.socket_t, buffer: []u8, timeout_ms: u32) DeadlineWriter {
         return .{
+            .io = io,
             .socket = socket,
             .timeout_ms = timeout_ms,
             .interface = .{
@@ -148,26 +150,33 @@ const DeadlineWriter = struct {
     }
 
     fn writeAll(self: *DeadlineWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        // 超时是整次写的绝对期限，不是每次 poll 的期限：慢速滴流客户端
+        // 每次都让 poll 立即返回，用相对期限会让写永远不超时。
+        const started = std.Io.Timestamp.now(self.io, .awake);
+
         var offset: usize = 0;
         while (offset < bytes.len) {
+            const timeout = self.remainingTimeoutMs(started) orelse return error.WriteFailed;
+
             var poll_fds = [_]std.posix.pollfd{.{
                 .fd = self.socket,
                 .events = std.posix.POLL.OUT,
                 .revents = 0,
             }};
 
-            const timeout: i32 = @intCast(@min(self.timeout_ms, std.math.maxInt(i32)));
             const ready = std.posix.poll(&poll_fds, timeout) catch return error.WriteFailed;
             if (ready == 0) return error.WriteFailed;
 
-            // 直接走 send(2)：std.posix 没有公开 send，`MSG_DONTWAIT`
-            // 让单次写不阻塞，EAGAIN 交给 poll 重试，超时即失败。
+            // `sendto` 在 libc 与纯 Linux 两种构建下都存在（std.posix 没有
+            // 公开 send），MSG_DONTWAIT 让单次写不阻塞，EAGAIN 交回 poll。
             const remaining = bytes[offset..];
-            const rc = std.posix.system.send(
+            const rc = std.posix.system.sendto(
                 self.socket,
                 remaining.ptr,
                 remaining.len,
                 std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL,
+                null,
+                0,
             );
             switch (std.posix.errno(rc)) {
                 .SUCCESS => offset += @intCast(rc),
@@ -175,6 +184,21 @@ const DeadlineWriter = struct {
                 else => return error.WriteFailed,
             }
         }
+    }
+
+    /// 距绝对期限还剩多少毫秒；`null` 表示已经超时。
+    ///
+    /// `timeout_ms == 0` 表示不设上限，返回 -1 让 poll 永久等待。
+    fn remainingTimeoutMs(self: *DeadlineWriter, started: std.Io.Timestamp) ?i32 {
+        if (self.timeout_ms == 0) return -1;
+
+        const now = std.Io.Timestamp.now(self.io, .awake);
+        const elapsed_ns = now.nanoseconds - started.nanoseconds;
+        const elapsed_ms: u64 = @intCast(@max(@divTrunc(elapsed_ns, std.time.ns_per_ms), 0));
+
+        if (elapsed_ms >= self.timeout_ms) return null;
+
+        return @intCast(self.timeout_ms - elapsed_ms);
     }
 };
 
@@ -355,7 +379,7 @@ fn serveConnectionInner(a: Allocator, io: std.Io, conn: std.Io.net.Stream, optio
     var write_buf: [4096]u8 = undefined;
 
     var stream_reader = conn.reader(io, &read_buf);
-    var deadline_writer = DeadlineWriter.init(conn.socket.handle, &write_buf, options.write_timeout_ms);
+    var deadline_writer = DeadlineWriter.init(io, conn.socket.handle, &write_buf, options.write_timeout_ms);
     const reader: *std.Io.Reader = &stream_reader.interface;
     const writer: *std.Io.Writer = &deadline_writer.interface;
 
@@ -1005,7 +1029,7 @@ test "DeadlineWriter：正常写入与对端不读时超时" {
 
     // 正常写入：对端读走数据。
     var write_buffer: [256]u8 = undefined;
-    var writer = DeadlineWriter.init(pair.server.socket.handle, &write_buffer, 100);
+    var writer = DeadlineWriter.init(io, pair.server.socket.handle, &write_buffer, 100);
     try writer.interface.writeAll("hello");
     try writer.interface.flush();
 
@@ -1015,12 +1039,20 @@ test "DeadlineWriter：正常写入与对端不读时超时" {
     try reader.interface.readSliceAll(&got);
     try std.testing.expectEqualStrings("hello", &got);
 
-    // 对端不读：小超时下写满 socket 缓冲后必须返回错误而不是挂住。
-    var blocked_writer = DeadlineWriter.init(pair.server.socket.handle, &write_buffer, 20);
+    // 对端不读：把发送缓冲压到 4 KiB，写 128 KiB 必然在 20ms 内超时。
+    const small_send_buffer: c_int = 4096;
+    try std.posix.setsockopt(
+        pair.server.socket.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.SNDBUF,
+        std.mem.asBytes(&small_send_buffer),
+    );
+
+    var blocked_writer = DeadlineWriter.init(io, pair.server.socket.handle, &write_buffer, 20);
     const payload: [4096]u8 = @splat('x');
     var sent: usize = 0;
     var failed = false;
-    while (sent < 16 * 1024 * 1024) : (sent += payload.len) {
+    while (sent < 128 * 1024) : (sent += payload.len) {
         blocked_writer.interface.writeAll(&payload) catch {
             failed = true;
             break;

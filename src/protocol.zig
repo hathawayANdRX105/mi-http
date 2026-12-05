@@ -211,7 +211,10 @@ pub const StreamBudget = struct {
     }
 
     /// 释放一个流名额，调用方保证与一次成功的 `tryAcquire` 配对。
+    ///
+    /// 未配对释放会让计数回绕到 maxInt，之后所有流都会被拒绝。
     pub fn release(self: *StreamBudget) void {
+        std.debug.assert(self.active.load(.monotonic) > 0);
         _ = self.active.fetchSub(1, .monotonic);
     }
 
