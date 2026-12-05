@@ -189,6 +189,41 @@ pub const Pipeline = struct {
     }
 };
 
+/// 活跃流式响应的进程级预算。
+///
+/// 计数在 `tryAcquire` 与 `release` 之间配对；超过 `limit` 时拒绝新流。
+/// 由 `run()` 按 `Options.max_streams` 创建，调用方不要自行分配。
+pub const StreamBudget = struct {
+    active: std.atomic.Value(usize) = .init(0),
+    limit: usize,
+
+    /// 尝试占用一个流名额，超限返回 false。
+    pub fn tryAcquire(self: *StreamBudget) bool {
+        var current = self.active.load(.monotonic);
+        while (current < self.limit) {
+            if (self.active.cmpxchgWeak(current, current + 1, .monotonic, .monotonic)) |actual| {
+                current = actual;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 释放一个流名额，调用方保证与一次成功的 `tryAcquire` 配对。
+    ///
+    /// 未配对释放会让计数回绕到 maxInt，之后所有流都会被拒绝。
+    pub fn release(self: *StreamBudget) void {
+        std.debug.assert(self.active.load(.monotonic) > 0);
+        _ = self.active.fetchSub(1, .monotonic);
+    }
+
+    /// 当前活跃流数量。
+    pub fn count(self: *const StreamBudget) usize {
+        return self.active.load(.monotonic);
+    }
+};
+
 pub const Options = struct {
     /// 要绑定的 `host:port`。
     listen: []const u8,
@@ -217,6 +252,16 @@ pub const Options = struct {
     /// 默认与 httpx 的 keepAliveIdle 一致；只作用于 HTTP/1.1，h2 连接
     /// 由协议自身的 PING 保活。
     idle_timeout_ms: u32 = 30_000,
+    /// 单次响应写入的阻塞上限（毫秒），0 表示不设上限。
+    ///
+    /// 超时后写入失败并关闭连接，避免不读数据的客户端永久占住 worker。
+    write_timeout_ms: u32 = 30_000,
+    /// 同时活跃的流式响应上限，0 表示不限制。
+    ///
+    /// 超限时 `.stream` 响应在开始流式前返回 429，普通请求不受影响。
+    max_streams: usize = 0,
+    /// 由 `run()` 按 `max_streams` 创建并注入；调用方不要设置。
+    stream_budget: ?*StreamBudget = null,
     handler: Handler,
 };
 
@@ -288,4 +333,20 @@ test "Pipeline：按数组顺序执行，短路时停止" {
     const denied = try denied_pipeline.handle(arena_allocator, .{ .method = "GET", .path = "/x" });
     try std.testing.expectEqual(@as(u16, 401), denied.status);
     try std.testing.expectEqualStrings("d", order.items);
+}
+
+test "StreamBudget：占用、超限与释放" {
+    var budget = StreamBudget{ .limit = 2 };
+
+    try std.testing.expect(budget.tryAcquire());
+    try std.testing.expect(budget.tryAcquire());
+    try std.testing.expectEqual(@as(usize, 2), budget.count());
+
+    // 超限不再发放名额。
+    try std.testing.expect(!budget.tryAcquire());
+
+    budget.release();
+    try std.testing.expectEqual(@as(usize, 1), budget.count());
+    try std.testing.expect(budget.tryAcquire());
+    try std.testing.expectEqual(@as(usize, 2), budget.count());
 }
