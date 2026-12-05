@@ -44,14 +44,12 @@ pub const Server = struct {
     stream_budget: ?*protocol.StreamBudget,
     /// 接受循环是否仍在运行；stop 置 false 后 accept 错误不再上抛。
     running: std.atomic.Value(bool) = .init(true),
-    /// listener 由 accept 循环所在线程负责 deinit，stop 只 shutdown fd。
-    listener_released: bool = false,
 
     /// 阻塞跑接受循环直到 `stop`。
     ///
     /// accept 前先 poll 监听 fd（超时 `accept_poll_interval_ms`），
-    /// 因此 stop 只需置位 running，循环在下一个周期自行退出，
-    /// 不需要从别的线程关闭监听 fd。
+    /// 因此 stop 只需置位 running，循环在至多一个周期后退出，
+    /// 监听 fd 只在 `deinit` 关闭。
     pub fn serve(self: *Server) !void {
         while (true) {
             if (!self.running.load(.acquire)) return;
@@ -145,12 +143,11 @@ pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
         .stream_budget = stream_budget,
     };
 
-    server.pool.start() catch |err| {
-        server.pool.deinit();
-        listener.deinit(io);
-        a.destroy(server);
-        return err;
-    };
+    // 失败时由 errdefer 链负责：pool.deinit 会 close 并 join 已启动的
+    // worker，随后 listener/budget/server 依声明逆序释放。不要在 catch
+    // 里重复清理，否则会二次释放。
+    errdefer server.pool.deinit();
+    try server.pool.start();
 
     return server;
 }
@@ -308,6 +305,12 @@ const Connection = struct {
     options: Options,
 };
 
+/// 服务中的连接与它的稳定身份。
+const ActiveConnection = struct {
+    id: u64,
+    stream: std.Io.net.Stream,
+};
+
 /// 固定 worker 池：N 个线程消费一条 FIFO 队列。入队前必须先
 /// `tryAcquire` 拿到名额，名额数 = worker 数 + `queue_capacity`，
 /// 因此队列长度有上限、不接受超额连接。
@@ -330,8 +333,11 @@ const Pool = struct {
     queue: std.ArrayListUnmanaged(Connection) = .empty,
     /// 队列头索引，出队 O(1)；队列空时整体回收。
     queue_head: usize = 0,
-    /// 正在被 worker 服务的连接，用于停机时强制 shutdown。
-    active: std.ArrayListUnmanaged(std.Io.net.Stream) = .empty,
+    /// 正在被 worker 服务的连接，用于停机时强制 shutdown。id 单调递增，
+    /// 避免 fd 复用后按 handle 误删。
+    active: std.ArrayListUnmanaged(ActiveConnection) = .empty,
+    /// 下一个 active 连接的稳定 id。
+    next_active_id: u64 = 0,
     /// 在册连接总数（worker 数 + 队列容量），用于计算 inFlight。
     total_permits: usize,
     /// worker 线程句柄，deinit 逐个 join 后才释放队列内存。
@@ -385,8 +391,8 @@ const Pool = struct {
         for (self.queue.items[self.queue_head..]) |conn| {
             conn.stream.shutdown(self.io, .both) catch {};
         }
-        for (self.active.items) |stream| {
-            stream.shutdown(self.io, .both) catch {};
+        for (self.active.items) |entry| {
+            entry.stream.shutdown(self.io, .both) catch {};
         }
     }
 
@@ -467,7 +473,12 @@ const Pool = struct {
         self.not_empty.signal(self.io);
     }
 
-    fn pop(self: *Pool) PopError!Connection {
+    const Popped = struct {
+        conn: Connection,
+        active_id: u64,
+    };
+
+    fn pop(self: *Pool) PopError!Popped {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -488,22 +499,28 @@ const Pool = struct {
             self.queue_head = 0;
         }
 
-        return conn;
+        // 在锁内置入 active：出队与登记之间不能留空窗，否则停机时
+        // shutdownActive 看不到这条连接。
+        const active_id = self.next_active_id;
+        self.next_active_id += 1;
+        self.active.append(self.allocator, .{ .id = active_id, .stream = conn.stream }) catch {
+            // 登记失败时连接不能进入服务，否则停机永远无法强制关闭它。
+            conn.stream.close(self.io);
+            self.permits += 1;
+            return error.Closed;
+        };
+
+        return .{ .conn = conn, .active_id = active_id };
     }
 
     fn workerMain(self: *Pool) void {
         while (true) {
-            const conn = self.pop() catch return;
+            const popped = self.pop() catch return;
+            serveConnection(self.allocator, self.io, popped.conn.stream, popped.conn.options);
 
             self.mutex.lockUncancelable(self.io);
-            self.active.append(self.allocator, conn.stream) catch {};
-            self.mutex.unlock(self.io);
-
-            serveConnection(self.allocator, self.io, conn.stream, conn.options);
-
-            self.mutex.lockUncancelable(self.io);
-            for (self.active.items, 0..) |stream, index| {
-                if (stream.socket.handle == conn.stream.socket.handle) {
+            for (self.active.items, 0..) |entry, index| {
+                if (entry.id == popped.active_id) {
                     _ = self.active.swapRemove(index);
                     break;
                 }
@@ -1092,7 +1109,7 @@ test "池：入队与出队保持顺序，close 关闭排队连接" {
     try std.testing.expectEqual(@as(usize, 1), pool.queue.items.len);
 
     const got = try pool.pop();
-    try std.testing.expectEqual(pair.server.socket.handle, got.stream.socket.handle);
+    try std.testing.expectEqual(pair.server.socket.handle, got.conn.stream.socket.handle);
     try std.testing.expectEqual(@as(usize, pool.queue.items.len), pool.queue_head);
 
     // close 必须关闭排队连接的 socket：对端读到 EOF 而不是继续挂着。
