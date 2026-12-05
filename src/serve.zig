@@ -41,6 +41,12 @@ pub fn run(a: Allocator, io: std.Io, options: Options) !void {
 
     const workers = resolveWorkerCount(options.workers);
 
+    // 流预算由 run 持有，连接线程通过 Options 指针共享；run 不返回，
+    // 因此 budget 的生命周期覆盖整个服务期。
+    var stream_budget = protocol.StreamBudget{ .limit = options.max_streams };
+    var effective_options = options;
+    if (options.max_streams > 0) effective_options.stream_budget = &stream_budget;
+
     var pool = try Pool.init(a, io, workers, options.queue_capacity);
     defer pool.deinit();
 
@@ -56,7 +62,7 @@ pub fn run(a: Allocator, io: std.Io, options: Options) !void {
             continue;
         }
 
-        pool.post(Connection{ .stream = conn, .options = options }) catch {
+        pool.post(Connection{ .stream = conn, .options = effective_options }) catch {
             // 队列只在关闭后才会拒绝；此时进程即将退出，直接关连接。
             pool.release();
             conn.close(io);
@@ -96,6 +102,81 @@ fn refuse(io: std.Io, conn: std.Io.net.Stream) void {
     writer.interface.writeAll(overload_body) catch return;
     writer.interface.flush() catch return;
 }
+
+/// 带写超时的 socket writer。
+///
+/// `std.Io.Threaded` 把 `EAGAIN` 映射为 errno bug，`SO_SNDTIMEO` 会让进程
+/// panic，因此这里自己实现：每次写前 `poll(POLL.OUT)` 带 deadline，再用
+/// `MSG_DONTWAIT` 发送，超时返回 `error.WriteFailed`（std 的 Writer 错误
+/// 集只有这一种）。
+const DeadlineWriter = struct {
+    socket: std.posix.socket_t,
+    timeout_ms: u32,
+    interface: std.Io.Writer,
+
+    fn init(socket: std.posix.socket_t, buffer: []u8, timeout_ms: u32) DeadlineWriter {
+        return .{
+            .socket = socket,
+            .timeout_ms = timeout_ms,
+            .interface = .{
+                .buffer = buffer,
+                .vtable = &.{ .drain = drain },
+            },
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *DeadlineWriter = @fieldParentPtr("interface", w);
+
+        if (w.end > 0) {
+            try self.writeAll(w.buffer[0..w.end]);
+            w.end = 0;
+        }
+
+        var consumed: usize = 0;
+        for (data, 0..) |chunk, index| {
+            const repeats = if (index == data.len - 1) splat else 1;
+            var repeat: usize = 0;
+            while (repeat < repeats) : (repeat += 1) {
+                try self.writeAll(chunk);
+            }
+            if (index != data.len - 1) consumed += chunk.len;
+        }
+        if (data.len > 0) consumed += data[data.len - 1].len * splat;
+
+        return consumed;
+    }
+
+    fn writeAll(self: *DeadlineWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            var poll_fds = [_]std.posix.pollfd{.{
+                .fd = self.socket,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+
+            const timeout: i32 = @intCast(@min(self.timeout_ms, std.math.maxInt(i32)));
+            const ready = std.posix.poll(&poll_fds, timeout) catch return error.WriteFailed;
+            if (ready == 0) return error.WriteFailed;
+
+            // 直接走 send(2)：std.posix 没有公开 send，`MSG_DONTWAIT`
+            // 让单次写不阻塞，EAGAIN 交给 poll 重试，超时即失败。
+            const remaining = bytes[offset..];
+            const rc = std.posix.system.send(
+                self.socket,
+                remaining.ptr,
+                remaining.len,
+                std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL,
+            );
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => offset += @intCast(rc),
+                .AGAIN, .INTR => continue,
+                else => return error.WriteFailed,
+            }
+        }
+    }
+};
 
 const Connection = struct {
     stream: std.Io.net.Stream,
@@ -274,9 +355,9 @@ fn serveConnectionInner(a: Allocator, io: std.Io, conn: std.Io.net.Stream, optio
     var write_buf: [4096]u8 = undefined;
 
     var stream_reader = conn.reader(io, &read_buf);
-    var stream_writer = conn.writer(io, &write_buf);
+    var deadline_writer = DeadlineWriter.init(conn.socket.handle, &write_buf, options.write_timeout_ms);
     const reader: *std.Io.Reader = &stream_reader.interface;
-    const writer: *std.Io.Writer = &stream_writer.interface;
+    const writer: *std.Io.Writer = &deadline_writer.interface;
 
     var peer_buf: [64]u8 = undefined;
     const peer = formatPeer(&peer_buf, conn.socket.address);
@@ -458,7 +539,7 @@ fn serveHttp1(
         };
 
         const persistent = responseReusable(response);
-        try writeResponse(&req, arena_allocator, response);
+        try writeResponse(&req, arena_allocator, response, options.stream_budget);
         // 客户端请求了 `connection: close`，或响应不可复用连接：结束循环，
         // 连接由 `serveConnection` 关闭。
         // 第三个条件是 std 的权威判定：`respond` 丢弃未读请求体失败时它会
@@ -508,6 +589,7 @@ fn writeResponse(
     req: *std.http.Server.Request,
     a: Allocator,
     response: Response,
+    stream_budget: ?*protocol.StreamBudget,
 ) !void {
     var res = response;
     defer res.deinit();
@@ -519,6 +601,22 @@ fn writeResponse(
             // ByteStream（内层 defer 先执行，外层再对已释放对象调一次）。
             res.body = .empty;
             defer stream.deinit();
+
+            // 预算在 `.stream` 分支作用域内释放：defer 必须写在分支块里，
+            // 写在 if 块里会在 if 结束时立刻执行（那样等于没占名额）。
+            var acquired_budget: ?*protocol.StreamBudget = null;
+            if (stream_budget) |budget| {
+                if (!budget.tryAcquire()) {
+                    try respondBytes(req, a, .{
+                        .status = 429,
+                        .content_type = "application/json",
+                        .body = .{ .bytes = "{\"code\":\"too_many_streams\",\"message\":\"too many concurrent streams\"}" },
+                    });
+                    return;
+                }
+                acquired_budget = budget;
+            }
+            defer if (acquired_budget) |budget| budget.release();
             var buffer: [4096]u8 = undefined;
             var body_writer = try req.respondStreaming(&buffer, .{
                 .respond_options = .{
@@ -897,4 +995,36 @@ test "waitForInput：空闲超时返回 false，数据到达返回 true" {
 
     // 未设置超时（0）时直接放行，不阻塞。
     try std.testing.expect(waitForInput(io, pair.server, &reader.interface, 0));
+}
+
+test "DeadlineWriter：正常写入与对端不读时超时" {
+    const io = std.testing.io;
+
+    var pair = try TestSocketPair.init(io);
+    defer pair.deinit(io);
+
+    // 正常写入：对端读走数据。
+    var write_buffer: [256]u8 = undefined;
+    var writer = DeadlineWriter.init(pair.server.socket.handle, &write_buffer, 100);
+    try writer.interface.writeAll("hello");
+    try writer.interface.flush();
+
+    var read_buffer: [8]u8 = undefined;
+    var reader = pair.client.reader(io, &read_buffer);
+    var got: [5]u8 = undefined;
+    try reader.interface.readSliceAll(&got);
+    try std.testing.expectEqualStrings("hello", &got);
+
+    // 对端不读：小超时下写满 socket 缓冲后必须返回错误而不是挂住。
+    var blocked_writer = DeadlineWriter.init(pair.server.socket.handle, &write_buffer, 20);
+    const payload: [4096]u8 = @splat('x');
+    var sent: usize = 0;
+    var failed = false;
+    while (sent < 16 * 1024 * 1024) : (sent += payload.len) {
+        blocked_writer.interface.writeAll(&payload) catch {
+            failed = true;
+            break;
+        };
+    }
+    try std.testing.expect(failed);
 }
