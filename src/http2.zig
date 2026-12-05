@@ -1,44 +1,33 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
-const transport = @import("httpx").protocols.http2.transport;
+const h2_server = @import("h2_server.zig");
 
 /// h2 —— HTTP/2 传输桥接（当前 h2c prior knowledge，后续 TLS-ALPN）。
 ///
-/// 只用 httpx 的协议引擎：`serveStream` + Session + HPACK + 流控。
-/// 不引入那棵树的 Router、Context 或中间件——
-/// 洋葱层位于 httpx 自己的 httpServer.zig 外壳里，本包
-/// 不使用它。下面每个请求都走与 HTTP/1.1 路径相同的
-/// `protocol.Handler`，因此两个协议版本共享同一套分派，不会漂移。
+/// 协议引擎（Session、HPACK、帧、流控）来自 httpx；连接循环与流式
+/// 响应出口在本文件旁边的 `h2_server.zig` 中自维护。每个请求都走与
+/// HTTP/1.1 路径相同的 `protocol.Handler`，两个协议版本共享同一套分派。
 ///
 /// 线程模型：`serveStream` 是阻塞的单连接循环；调用方负责每连接一线程。
-/// httpx 当前只接受完整字节响应，因此 SSE/拉取式响应在 h2 上明确返回 501，
-/// 不会静默整段缓冲或阻塞同一连接的其它流。
 const ConnCtx = struct {
-    /// 每请求用 `.retain_capacity` 重置：一个请求的分配
-    /// 在连接保持打开期间即被回收（与 httpx 自己的 h2
-    /// 桥接采用的策略相同）。
-    arena: std.heap.ArenaAllocator,
     options: protocol.Options,
     peer: []const u8,
 };
 
-/// httpx 对每个完整 HTTP/2 请求调用一次的 handler：method、path、
-/// 解码后的 header 字段、完整 body。运行注入的 handler，并把
-/// 结果投影到传输层的响应形状上。
+/// httpx 对每个完整 HTTP/2 请求调用一次：method、path、解码后的 header、
+/// 完整 body。运行注入的 handler，并把结果投影到传输层的响应形状。
 fn handle(
     ctxPtr: ?*anyopaque,
+    a: std.mem.Allocator,
     method: []const u8,
     path: []const u8,
-    headers: []const transport.Header,
+    headers: []const h2_server.Header,
     body: []const u8,
-) anyerror!transport.HandlerResponse {
+) anyerror!h2_server.HandlerResponse {
     const c: *ConnCtx = @ptrCast(@alignCast(ctxPtr.?));
     if (c.options.metrics) |metrics| {
         _ = metrics.requests_total.fetchAdd(1, .monotonic);
     }
-
-    _ = c.arena.reset(.retain_capacity);
-    const a = c.arena.allocator();
 
     const kh = try a.alloc(protocol.Header, headers.len);
     for (headers, 0..) |header, index| kh[index] = .{ .name = header.name, .value = header.value };
@@ -55,41 +44,24 @@ fn handle(
     var response = try c.options.handler.handle(a, request);
     defer response.deinit();
 
-    const response_body = switch (response.body) {
-        .empty => "",
-        .bytes => |bytes| bytes,
-        .stream => {
-            // httpx 尚无流式响应出口；defer response.deinit 关闭上游流并释放许可。
-            const error_headers = try a.alloc(transport.Header, 1);
-            error_headers[0] = .{ .name = "content-type", .value = "application/json" };
-            return .{
-                .status = 501,
-                .headers = error_headers,
-                .body = "{\"error\":{\"code\":\"streaming_not_supported\",\"message\":\"streaming responses require HTTP/1.1\"}}",
-            };
-        },
+    const response_body: h2_server.Body = switch (response.body) {
+        .empty => .empty,
+        .bytes => |bytes| .{ .bytes = bytes },
+        .stream => |stream| .{ .stream = stream },
     };
+    // 流的所有权移交给传输层；置空避免外层 deinit 二次释放。
+    response.body = .empty;
+
+    const response_headers = try a.alloc(h2_server.Header, response.headers.len);
+    for (response.headers, 0..) |header, index| {
+        response_headers[index] = .{ .name = header.name, .value = header.value };
+    }
 
     return .{
         .status = response.status,
-        .headers = try headersOf(a, response),
+        .headers = response_headers,
         .body = response_body,
     };
-}
-
-/// 两种传输的 JSON 响应策略：正确的 content type，绝不缓存。
-fn headersOf(a: std.mem.Allocator, response: protocol.Response) ![]transport.Header {
-    var out: std.ArrayListUnmanaged(transport.Header) = .empty;
-    if (response.content_type) |content_type| {
-        try out.append(a, .{ .name = "content-type", .value = content_type });
-    }
-    for (response.headers) |header| {
-        try out.append(a, .{ .name = header.name, .value = header.value });
-    }
-    if (response.no_store) {
-        try out.append(a, .{ .name = "cache-control", .value = "no-store" });
-    }
-    return out.items;
 }
 
 fn stripQuery(path: []const u8) []const u8 {
@@ -97,21 +69,14 @@ fn stripQuery(path: []const u8) []const u8 {
     return path;
 }
 
-/// 原始查询串（不含 `?`，也不含 `#` 之后的片段）。
 fn queryOf(path: []const u8) []const u8 {
-    const start = std.mem.indexOfScalar(u8, path, '?') orelse return "";
-    const rest = path[start + 1 ..];
+    const query_start = std.mem.indexOfScalar(u8, path, '?') orelse return "";
+    const rest = path[query_start + 1 ..];
     if (std.mem.indexOfScalar(u8, rest, '#')) |hash| return rest[0..hash];
     return rest;
 }
 
 /// 把 std.Io socket 适配成传输层的阻塞字节流接口。
-///
-/// 读取走连接的 `std.Io.Reader`——而不是裸 socket——
-/// 因为 serve.zig 的协议嗅探已把首批字节 peek 进该
-/// 缓冲区；直接读 socket 会丢失它们。写入走
-/// 连接带缓冲的 writer，每次调用都 flush，使控制帧
-/// （SETTINGS、WINDOW_UPDATE）立即到达对端。
 const SocketIo = struct {
     reader: *std.Io.Reader,
     writer: *std.Io.Writer,
@@ -119,9 +84,6 @@ const SocketIo = struct {
     fn read(ctxPtr: ?*anyopaque, buf: []u8) anyerror!usize {
         const s: *SocketIo = @ptrCast(@alignCast(ctxPtr.?));
         // 每次调用只做一次 readVec：传输层每轮循环只需要“一些字节”。
-        // 填满缓冲的调用（readSliceShort）会让握手死锁
-        // ——客户端在等我们的 SETTINGS ACK，而我们在
-        // 等一个完整的 16 KB 缓冲。
         var chunks = [_][]u8{buf};
         return s.reader.readVec(&chunks) catch return 0;
     }
@@ -134,24 +96,16 @@ const SocketIo = struct {
 };
 
 /// HTTP/2 客户端连接前言（RFC 9113 §3.4），固定 24 字节。
-/// serve.zig peek 这么多字节，并调用 `isH2Preface` 选择路径。
 pub const h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub const h2_preface_len = h2_preface.len;
 
-/// `bytes` 以 HTTP/2 前言开头时为真。调用方恰好 peek
-/// `h2_preface_len` 字节，所以这里的前缀匹配就是完整匹配。
+/// `bytes` 以 HTTP/2 前言开头时为真。
 pub fn isH2Preface(bytes: []const u8) bool {
     if (bytes.len < h2_preface_len) return false;
     return std.mem.startsWith(u8, bytes, h2_preface);
 }
 
-/// 服务一条 HTTP/2 连接：握手、多路复用流，阻塞
-/// 直到对端离开或会话出错。
-///
-/// `reader` 持有连接的带缓冲 reader，其缓冲区里已包含
-/// peek 到的前言（由 serve.zig 的嗅探放入）；传输层的
-/// 首批读取会把它排空。`initial` 保持为空——前言由
-/// 会话从流中校验，而不是重新喂入。
+/// 服务一条 HTTP/2 连接：握手、多路复用流，阻塞到对端离开或会话出错。
 pub fn serve(
     a: std.mem.Allocator,
     reader: *std.Io.Reader,
@@ -160,10 +114,9 @@ pub fn serve(
     peer: []const u8,
 ) !void {
     var sock = SocketIo{ .reader = reader, .writer = writer };
-    var ctx = ConnCtx{ .arena = std.heap.ArenaAllocator.init(a), .options = options, .peer = peer };
-    defer ctx.arena.deinit();
+    var ctx = ConnCtx{ .options = options, .peer = peer };
 
-    try transport.serveStream(a, .{
+    try h2_server.serveStream(a, .{
         .ctx = &sock,
         .readFn = SocketIo.read,
         .writeAllFn = SocketIo.writeAll,
@@ -192,21 +145,28 @@ const Http2ProbeHandler = struct {
 
 test "`handle` 执行注入的处理器" {
     var probe: Http2ProbeHandler = .{};
+    var stream_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer stream_arena.deinit();
+    const arena_allocator = stream_arena.allocator();
+
     var ctx = ConnCtx{
-        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
         .options = .{ .listen = "", .handler = protocol.Handler.from(Http2ProbeHandler, &probe) },
         .peer = "",
     };
-    defer ctx.arena.deinit();
-    const res = try handle(&ctx, "GET", "/resource?x=1", &.{}, "");
+    const res = try handle(&ctx, arena_allocator, "GET", "/resource?x=1", &.{}, "");
     try std.testing.expectEqual(@as(u16, 200), res.status);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "/resource") != null);
+    const body = switch (res.body) {
+        .bytes => |bytes| bytes,
+        else => "",
+    };
+    try std.testing.expect(std.mem.indexOf(u8, body, "/resource") != null);
 }
 
 test "从派发目标中分离路径与查询串" {
     try std.testing.expectEqualStrings("/resource/abc", stripQuery("/resource/abc?full=1"));
     try std.testing.expectEqualStrings("full=1", queryOf("/resource/abc?full=1"));
     try std.testing.expectEqualStrings("", queryOf("/resource/abc"));
+    try std.testing.expectEqualStrings("a=1", queryOf("/x?a=1#frag"));
 }
 
 const StubStream = struct {
@@ -232,16 +192,19 @@ const StreamProbeHandler = struct {
     }
 };
 
-test "HTTP2 流式响应明确拒绝并关闭上游流" {
+test "HTTP2 流式响应移交给传输层" {
     var probe = StreamProbeHandler{};
+    var stream_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer stream_arena.deinit();
+    const arena_allocator = stream_arena.allocator();
+
     var ctx = ConnCtx{
-        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
         .options = .{ .listen = "", .handler = protocol.Handler.from(StreamProbeHandler, &probe) },
         .peer = "",
     };
-    defer ctx.arena.deinit();
-    const res = try handle(&ctx, "POST", "/submit", &.{}, "{}");
-    try std.testing.expectEqual(@as(u16, 501), res.status);
-    try std.testing.expectEqual(@as(usize, 1), probe.stream.deinit_calls);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "streaming_not_supported") != null);
+
+    const res = try handle(&ctx, arena_allocator, "POST", "/submit", &.{}, "{}");
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    try std.testing.expect(res.body == .stream);
+    res.body.stream.deinit();
 }

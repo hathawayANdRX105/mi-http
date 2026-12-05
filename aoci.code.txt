@@ -4,11 +4,13 @@
 .gitattributes[FV4T]: F:规定文本文件使用 LF 行尾 | R:- | A:- | S:由 AOCI 初始化生成，确保跨平台检出稳定
 .gitignore[FV4T]: F:排除构建缓存、输出目录与 AOCI 运行资产 | R:- | A:- | S:zig-pkg 与 .zig-cache 可由构建过程重建
 AGENTS.md[SG6S]: F:规定基础库边界、模块命名、验证命令与 AOCI 维护方式 | R:code:aoci.txt,code:aoci.meta.txt,code:aoci.code.txt | A:- | S:aoci:begin 至 aoci:end 区块由工具维护，不得手编
-README.md[SG7T]: F:说明库定位、能力、构建与依赖方式 | R:code:build.zig,code:build.zig.zon | A:- | S:对外模块名固定为 http_serve；能力段列出 worker 池与连接上限、数组管线中间件
+README.md[SG7T]: F:说明库定位、能力、构建与依赖方式 | R:code:build.zig,code:build.zig.zon | A:- | S:对外模块名固定为 http_serve；能力段列出 worker 池、连接上限、数组管线与 h2 流式；h2 服务端桥接改编自 httpx 见 NOTICE.md
 build.zig[XV9T]: F:定义 http_serve 模块、httpx 依赖与测试步骤 | R:code:build.zig.zon,code:src/serve.zig,code:src/http2.zig | A:build,test | S:模块名固定为 http_serve；serve 与 http2 分别收集测试
 build.zig.zon[XV7T]: F:声明 mi_http 包身份、Zig 版本与 httpx 锁定依赖 | R:code:build.zig | A:- | S:httpx 仅用于 HTTP/2 协议引擎，升级须同步 hash 与注释
+NOTICE.md[SG7T]: F:记录改编自 httpx.zig 的代码范围、版权与 MIT 许可全文 | R:code:src/h2_server.zig | A:- | S:上游锁定 0.2.4 commit fefbe63；修改 h2_server.zig 时同步核对来源说明
 
 ===/<repository>/src/===
-http2.zig[MN8M]: F:在 httpx 协议引擎上实现 h2c 连接、请求投影与完整字节响应 | R:code:src/protocol.zig,code:src/serve.zig,code:build.zig.zon | A:serve,isH2Preface | S:读取必须经过连接 reader 以保留嗅探字节；每次 readVec 只取部分数据以避免握手死锁；流式响应返回 501 并关闭调用方流；每个 h2 请求计入 requests_total
+http2.zig[RN7M]: F:桥接 h2c 连接：嗅探前言、把 h2 请求投影成 protocol.Handler 调用并把响应交给流式传输层 | R:code:src/protocol.zig,code:src/h2_server.zig,code:src/serve.zig | A:serve,isH2Preface | S:读取必须经过连接 reader 以保留嗅探字节；每流独立 arena 由 h2_server 传入；流式响应不再返回 501；协议引擎来自 httpx，连接循环本地维护
 protocol.zig[CN5L]: F:定义请求、响应、处理器、数组管线、连接超时、流预算与传输指标的通用词汇 | R:code:src/serve.zig,code:src/http2.zig | A:Handler,Stage,Pipeline,StreamBudget,Metrics,Response | S:请求字符串仅在 Handler 调用期间有效；ByteStream 块在下次拉取前有效；Stage 与 Pipeline 必须比它们的 Handler 活得久；StreamBudget 的 tryAcquire 必须与 release 配对；Metrics 只观测不参与决策
 serve.zig[RN6L]: F:实现固定 worker 池上的 HTTP/1.1 keep-alive 循环、优雅停机、传输指标与 h2c 桥接、协议嗅探、请求解码和响应写入 | R:code:src/protocol.zig,code:src/http2.zig | A:run,start,Server,serveHttp1,responseReusable | S:线程数=workers（默认 CPU 数上限 16，栈 512KiB）；在册连接上限=workers+queue_capacity，超额 503；stop(drain_ms) 先停接受再 drain，到期 shutdown 剩余连接；写超时用绝对 deadline+poll+sendto；流超预算回 429；h2 流式返 501
+h2_server.zig[RN8L]: F:在 httpx Session 上实现 h2c 服务端会话循环、请求状态与流式响应发送 | R:code:src/protocol.zig,code:src/http2.zig | A:serveStream,HandlerResponse,Body,ServerOptions | S:改编自 httpx transport 服务端部分（MIT，见 NOTICE.md）；响应体按窗口 sendData，返回 0 必须等 WINDOW_UPDATE；有可发送数据时不能阻塞在 read；每流独立 arena 与流对象由本层持有
