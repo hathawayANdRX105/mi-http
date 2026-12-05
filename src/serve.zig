@@ -82,6 +82,9 @@ pub const Server = struct {
                     _ = metrics.requests_rejected_503.fetchAdd(1, .monotonic);
                 }
                 refuse(self.io, conn);
+                if (self.options.metrics) |metrics| {
+                    _ = metrics.connections_closed.fetchAdd(1, .monotonic);
+                }
                 continue;
             }
 
@@ -461,10 +464,13 @@ const Pool = struct {
 
         self.closed = true;
 
-        // 排队中的连接从未被服务：关掉 socket 并归还在册名额。
+        // 排队中的连接从未被服务：关掉 socket、归还在册名额并递减队列计数。
         for (self.queue.items[self.queue_head..]) |conn| {
             conn.stream.close(self.io);
             self.permits += 1;
+            if (self.metrics) |metrics| {
+                _ = metrics.queue_depth.fetchSub(1, .monotonic);
+            }
         }
 
         self.queue.clearRetainingCapacity();
@@ -585,7 +591,7 @@ fn serveConnection(a: Allocator, io: std.Io, conn: std.Io.net.Stream, options: O
 
     serveConnectionInner(a, io, conn, options) catch {
         if (options.metrics) |metrics| {
-            _ = metrics.read_errors.fetchAdd(1, .monotonic);
+            _ = metrics.connection_errors.fetchAdd(1, .monotonic);
         }
     };
 }
@@ -876,16 +882,15 @@ fn writeResponse(
                     return;
                 }
                 acquired_budget = budget;
-                if (metrics) |m| {
-                    _ = m.streams_active.fetchAdd(1, .monotonic);
-                }
             }
-            defer if (acquired_budget) |budget| {
-                budget.release();
-                if (metrics) |m| {
-                    _ = m.streams_active.fetchSub(1, .monotonic);
-                }
+
+            if (metrics) |m| {
+                _ = m.streams_active.fetchAdd(1, .monotonic);
+            }
+            defer if (metrics) |m| {
+                _ = m.streams_active.fetchSub(1, .monotonic);
             };
+            defer if (acquired_budget) |budget| budget.release();
             var buffer: [4096]u8 = undefined;
             var body_writer = try req.respondStreaming(&buffer, .{
                 .respond_options = .{

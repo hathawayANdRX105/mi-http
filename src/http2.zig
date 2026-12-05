@@ -33,6 +33,10 @@ fn handle(
     body: []const u8,
 ) anyerror!transport.HandlerResponse {
     const c: *ConnCtx = @ptrCast(@alignCast(ctxPtr.?));
+    if (c.options.metrics) |metrics| {
+        _ = metrics.requests_total.fetchAdd(1, .monotonic);
+    }
+
     _ = c.arena.reset(.retain_capacity);
     const a = c.arena.allocator();
 

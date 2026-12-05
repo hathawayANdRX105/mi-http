@@ -245,8 +245,8 @@ pub const Metrics = struct {
     write_timeouts: std.atomic.Value(u64) = .init(0),
     /// 读等待超时次数（首次请求与 keep-alive 空闲）。
     idle_timeouts: std.atomic.Value(u64) = .init(0),
-    /// 读错误次数。
-    read_errors: std.atomic.Value(u64) = .init(0),
+    /// 连接级错误次数，包含读、写与协议错误。
+    connection_errors: std.atomic.Value(u64) = .init(0),
     /// 当前排队等待 worker 的连接数。
     queue_depth: std.atomic.Value(u64) = .init(0),
 
@@ -260,7 +260,7 @@ pub const Metrics = struct {
         streams_rejected_429: u64,
         write_timeouts: u64,
         idle_timeouts: u64,
-        read_errors: u64,
+        connection_errors: u64,
         queue_depth: u64,
     };
 
@@ -275,7 +275,7 @@ pub const Metrics = struct {
             .streams_rejected_429 = self.streams_rejected_429.load(.monotonic),
             .write_timeouts = self.write_timeouts.load(.monotonic),
             .idle_timeouts = self.idle_timeouts.load(.monotonic),
-            .read_errors = self.read_errors.load(.monotonic),
+            .connection_errors = self.connection_errors.load(.monotonic),
             .queue_depth = self.queue_depth.load(.monotonic),
         };
     }
@@ -320,6 +320,8 @@ pub const Options = struct {
     /// 由 `start()` 按 `max_streams` 创建并注入；调用方不要设置。
     stream_budget: ?*StreamBudget = null,
     /// 可选的传输指标；为空时不统计。
+    ///
+    /// 指针由调用方持有，必须比 Server 活得久，直到 deinit 完成。
     metrics: ?*Metrics = null,
     handler: Handler,
 };
