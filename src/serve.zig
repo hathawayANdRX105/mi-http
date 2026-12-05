@@ -63,6 +63,7 @@ pub const Server = struct {
                 if (!self.running.load(.acquire)) return;
                 return err;
             };
+
             if (ready == 0) continue;
 
             const conn = self.listener.accept(self.io) catch |err| {
@@ -90,6 +91,7 @@ pub const Server = struct {
         if (!self.running.swap(false, .acq_rel)) return;
 
         const deadline = std.Io.Timestamp.now(self.io, .awake);
+
         while (self.pool.inFlight() > 0) {
             const now = std.Io.Timestamp.now(self.io, .awake);
             const elapsed_ms = @divTrunc(now.nanoseconds - deadline.nanoseconds, std.time.ns_per_ms);
@@ -947,6 +949,13 @@ test "响应决定连接是否可复用" {
     try std.testing.expect(!responseReusable(.{ .status = 200, .body = .{ .stream = probe } }));
 }
 
+/// 测试用接受循环线程：serve 的错误由测试忽略。
+const ServeThread = struct {
+    fn run(server: *Server) void {
+        server.serve() catch {};
+    }
+};
+
 const RecordingProbe = struct {
     calls: usize = 0,
     method_buf: [16]u8 = undefined,
@@ -1237,11 +1246,7 @@ test "stop：关闭监听、drain 在册连接并返回" {
     const server = try start(std.testing.allocator, io, options);
     defer server.deinit();
 
-    const serve_thread = try std.Thread.spawn(.{}, struct {
-        fn run(s: *Server) void {
-            s.serve() catch {};
-        }
-    }.run, .{server});
+    const serve_thread = try std.Thread.spawn(.{}, ServeThread.run, .{server});
     defer serve_thread.join();
 
     // 建一条 keep-alive 连接并完成一次请求，让它处于空闲在册状态。
