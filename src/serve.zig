@@ -71,7 +71,14 @@ pub const Server = struct {
                 return err;
             };
 
+            if (self.options.metrics) |metrics| {
+                _ = metrics.connections_accepted.fetchAdd(1, .monotonic);
+            }
+
             if (!self.pool.tryAcquire()) {
+                if (self.options.metrics) |metrics| {
+                    _ = metrics.requests_rejected_503.fetchAdd(1, .monotonic);
+                }
                 refuse(self.io, conn);
                 continue;
             }
@@ -140,7 +147,7 @@ pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
         .io = io,
         .listener = listener,
         .listener_fd = listener.socket.handle,
-        .pool = try Pool.init(a, io, workers, options.queue_capacity),
+        .pool = try Pool.init(a, io, workers, options.queue_capacity, options.metrics),
         .options = effective_options,
         .stream_budget = stream_budget,
     };
@@ -214,12 +221,20 @@ const DeadlineWriter = struct {
     socket: std.posix.socket_t,
     timeout_ms: u32,
     interface: std.Io.Writer,
+    metrics: ?*protocol.Metrics,
 
-    fn init(io: std.Io, socket: std.posix.socket_t, buffer: []u8, timeout_ms: u32) DeadlineWriter {
+    fn init(
+        io: std.Io,
+        socket: std.posix.socket_t,
+        buffer: []u8,
+        timeout_ms: u32,
+        metrics: ?*protocol.Metrics,
+    ) DeadlineWriter {
         return .{
             .io = io,
             .socket = socket,
             .timeout_ms = timeout_ms,
+            .metrics = metrics,
             .interface = .{
                 .buffer = buffer,
                 .vtable = &.{ .drain = drain },
@@ -256,7 +271,7 @@ const DeadlineWriter = struct {
 
         var offset: usize = 0;
         while (offset < bytes.len) {
-            const timeout = self.remainingTimeoutMs(started) orelse return error.WriteFailed;
+            const timeout = self.remainingTimeoutMs(started) orelse return self.timeoutFailure();
 
             var poll_fds = [_]std.posix.pollfd{.{
                 .fd = self.socket,
@@ -265,7 +280,8 @@ const DeadlineWriter = struct {
             }};
 
             const ready = std.posix.poll(&poll_fds, timeout) catch return error.WriteFailed;
-            if (ready == 0) return error.WriteFailed;
+
+            if (ready == 0) return self.timeoutFailure();
 
             // `sendto` 在 libc 与纯 Linux 两种构建下都存在（std.posix 没有
             // 公开 send），MSG_DONTWAIT 让单次写不阻塞，EAGAIN 交回 poll。
@@ -284,6 +300,15 @@ const DeadlineWriter = struct {
                 else => return error.WriteFailed,
             }
         }
+    }
+
+    /// 记录一次写超时并返回写失败。
+    fn timeoutFailure(self: *DeadlineWriter) std.Io.Writer.Error {
+        if (self.metrics) |metrics| {
+            _ = metrics.write_timeouts.fetchAdd(1, .monotonic);
+        }
+
+        return error.WriteFailed;
     }
 
     /// 距绝对期限还剩多少毫秒；`null` 表示已经超时。
@@ -340,6 +365,8 @@ const Pool = struct {
     active: std.ArrayListUnmanaged(ActiveConnection) = .empty,
     /// 下一个 active 连接的稳定 id。
     next_active_id: u64 = 0,
+    /// 可选指标，停机与响应路径共用。
+    metrics: ?*protocol.Metrics = null,
     /// 在册连接总数（worker 数 + 队列容量），用于计算 inFlight。
     total_permits: usize,
     /// worker 线程句柄，deinit 逐个 join 后才释放队列内存。
@@ -347,7 +374,13 @@ const Pool = struct {
     /// 置位后 worker 从 pop 收到 error.Closed 并退出。
     closed: bool = false,
 
-    fn init(allocator: Allocator, io: std.Io, worker_count: usize, queue_capacity: usize) !Pool {
+    fn init(
+        allocator: Allocator,
+        io: std.Io,
+        worker_count: usize,
+        queue_capacity: usize,
+        metrics: ?*protocol.Metrics,
+    ) !Pool {
         const permits = std.math.add(usize, worker_count, queue_capacity) catch
             return error.InvalidCapacity;
 
@@ -357,6 +390,7 @@ const Pool = struct {
             .worker_count = worker_count,
             .permits = permits,
             .total_permits = permits,
+            .metrics = metrics,
         };
     }
 
@@ -470,6 +504,9 @@ const Pool = struct {
             defer self.mutex.unlock(self.io);
 
             try self.queue.append(self.allocator, conn);
+            if (self.metrics) |metrics| {
+                _ = metrics.queue_depth.fetchAdd(1, .monotonic);
+            }
         }
 
         self.not_empty.signal(self.io);
@@ -503,6 +540,10 @@ const Pool = struct {
 
         // 在锁内置入 active：出队与登记之间不能留空窗，否则停机时
         // shutdownActive 看不到这条连接。
+        if (self.metrics) |metrics| {
+            _ = metrics.queue_depth.fetchSub(1, .monotonic);
+        }
+
         const active_id = self.next_active_id;
         self.next_active_id += 1;
         self.active.append(self.allocator, .{ .id = active_id, .stream = conn.stream }) catch {
@@ -536,7 +577,15 @@ const Pool = struct {
 
 fn serveConnection(a: Allocator, io: std.Io, conn: std.Io.net.Stream, options: Options) void {
     defer conn.close(io);
-    serveConnectionInner(a, io, conn, options) catch {};
+    defer if (options.metrics) |metrics| {
+        _ = metrics.connections_closed.fetchAdd(1, .monotonic);
+    };
+
+    serveConnectionInner(a, io, conn, options) catch {
+        if (options.metrics) |metrics| {
+            _ = metrics.read_errors.fetchAdd(1, .monotonic);
+        }
+    };
 }
 
 fn serveConnectionInner(a: Allocator, io: std.Io, conn: std.Io.net.Stream, options: Options) !void {
@@ -544,7 +593,7 @@ fn serveConnectionInner(a: Allocator, io: std.Io, conn: std.Io.net.Stream, optio
     var write_buf: [4096]u8 = undefined;
 
     var stream_reader = conn.reader(io, &read_buf);
-    var deadline_writer = DeadlineWriter.init(io, conn.socket.handle, &write_buf, options.write_timeout_ms);
+    var deadline_writer = DeadlineWriter.init(io, conn.socket.handle, &write_buf, options.write_timeout_ms, options.metrics);
     const reader: *std.Io.Reader = &stream_reader.interface;
     const writer: *std.Io.Writer = &deadline_writer.interface;
 
@@ -555,7 +604,7 @@ fn serveConnectionInner(a: Allocator, io: std.Io, conn: std.Io.net.Stream, optio
     // 为零，因此 HTTP/1.1 路径将这些相同字节扫描为请求头，h2 路径则将
     // 它们作为连接前言排空（RFC 9113 §3.4）。
     // 先等数据可读：只建连不发字节的客户端不应该无限期占住 worker。
-    if (!waitForInput(io, conn, reader, options.initial_timeout_ms)) return;
+    if (!waitForInput(io, conn, reader, options.initial_timeout_ms, options.metrics)) return;
     const peeked = reader.peek(h2.h2_preface_len) catch |err| switch (err) {
         error.EndOfStream => return,
         else => return err,
@@ -572,7 +621,13 @@ fn serveConnectionInner(a: Allocator, io: std.Io, conn: std.Io.net.Stream, optio
 /// `timeout_ms == 0` 表示不设上限，直接返回 true。读取缓冲里已有数据
 /// （pipelining 的下一个请求）时立即返回 true。超时或 poll 出错返回
 /// false，调用方据此关闭连接并释放 worker。
-fn waitForInput(io: std.Io, conn: ?std.Io.net.Stream, reader: *std.Io.Reader, timeout_ms: u32) bool {
+fn waitForInput(
+    io: std.Io,
+    conn: ?std.Io.net.Stream,
+    reader: *std.Io.Reader,
+    timeout_ms: u32,
+    metrics: ?*protocol.Metrics,
+) bool {
     _ = io;
 
     if (timeout_ms == 0) return true;
@@ -590,8 +645,15 @@ fn waitForInput(io: std.Io, conn: ?std.Io.net.Stream, reader: *std.Io.Reader, ti
     const poll_timeout: i32 = @intCast(@min(timeout_ms, std.math.maxInt(i32)));
     const ready = std.posix.poll(&poll_fds, poll_timeout) catch return false;
 
+    if (ready == 0) {
+        if (metrics) |m| {
+            _ = m.idle_timeouts.fetchAdd(1, .monotonic);
+        }
+        return false;
+    }
+
     // 对端已关闭或出错也算"可读"：交给 receiveHead 走正常关闭路径。
-    return ready > 0;
+    return true;
 }
 
 fn formatPeer(buf: []u8, address: std.Io.net.IpAddress) []const u8 {
@@ -646,7 +708,7 @@ fn serveHttp1(
 
         // keep-alive 空闲：等不到下一个请求就关闭连接释放 worker。
         // 空闲标签页正是 worker 被长期占用的主要来源。
-        if (!waitForInput(io, conn, reader, options.idle_timeout_ms)) return;
+        if (!waitForInput(io, conn, reader, options.idle_timeout_ms, options.metrics)) return;
 
         var req = http_server.receiveHead() catch |err| switch (err) {
             // keep-alive 连接上客户端读完了响应并正常关闭：没有请求可读，
@@ -711,6 +773,10 @@ fn serveHttp1(
             .peer = peer,
         };
 
+        if (options.metrics) |metrics| {
+            _ = metrics.requests_total.fetchAdd(1, .monotonic);
+        }
+
         const response = options.handler.handle(arena_allocator, request) catch |err| {
             // 处理器泄漏了未转换的错误：返回 500 错误信封，而不是断开 socket。
             var buf: [256]u8 = undefined;
@@ -728,7 +794,7 @@ fn serveHttp1(
         };
 
         const persistent = responseReusable(response);
-        try writeResponse(&req, arena_allocator, response, options.stream_budget);
+        try writeResponse(&req, arena_allocator, response, options.stream_budget, options.metrics);
         // 客户端请求了 `connection: close`，或响应不可复用连接：结束循环，
         // 连接由 `serveConnection` 关闭。
         // 第三个条件是 std 的权威判定：`respond` 丢弃未读请求体失败时它会
@@ -779,6 +845,7 @@ fn writeResponse(
     a: Allocator,
     response: Response,
     stream_budget: ?*protocol.StreamBudget,
+    metrics: ?*protocol.Metrics,
 ) !void {
     var res = response;
     defer res.deinit();
@@ -796,6 +863,9 @@ fn writeResponse(
             var acquired_budget: ?*protocol.StreamBudget = null;
             if (stream_budget) |budget| {
                 if (!budget.tryAcquire()) {
+                    if (metrics) |m| {
+                        _ = m.streams_rejected_429.fetchAdd(1, .monotonic);
+                    }
                     try respondBytes(req, a, .{
                         .status = 429,
                         .content_type = "application/json",
@@ -804,8 +874,16 @@ fn writeResponse(
                     return;
                 }
                 acquired_budget = budget;
+                if (metrics) |m| {
+                    _ = m.streams_active.fetchAdd(1, .monotonic);
+                }
             }
-            defer if (acquired_budget) |budget| budget.release();
+            defer if (acquired_budget) |budget| {
+                budget.release();
+                if (metrics) |m| {
+                    _ = m.streams_active.fetchSub(1, .monotonic);
+                }
+            };
             var buffer: [4096]u8 = undefined;
             var body_writer = try req.respondStreaming(&buffer, .{
                 .respond_options = .{
@@ -1046,7 +1124,7 @@ test "HTTP/1.1 keep-alive: 请求体截断返回 400 并结束连接" {
 
 test "池：并发名额用尽后 tryAcquire 失败，release 后恢复" {
     const io = std.testing.io;
-    var pool = try Pool.init(std.testing.allocator, io, 2, 0);
+    var pool = try Pool.init(std.testing.allocator, io, 2, 0, null);
     defer pool.deinit();
 
     try std.testing.expect(pool.tryAcquire());
@@ -1059,7 +1137,7 @@ test "池：并发名额用尽后 tryAcquire 失败，release 后恢复" {
     pool.release();
 
     // 队列容量扩大在册上限：1 个 worker + 2 个等待名额 = 3。
-    var queued_pool = try Pool.init(std.testing.allocator, io, 1, 2);
+    var queued_pool = try Pool.init(std.testing.allocator, io, 1, 2, null);
     defer queued_pool.deinit();
     try std.testing.expect(queued_pool.tryAcquire());
     try std.testing.expect(queued_pool.tryAcquire());
@@ -1101,7 +1179,7 @@ const TestSocketPair = struct {
 test "池：入队与出队保持顺序，close 关闭排队连接" {
     const io = std.testing.io;
 
-    var pool = try Pool.init(std.testing.allocator, io, 4, 1);
+    var pool = try Pool.init(std.testing.allocator, io, 4, 1, null);
     defer pool.deinit();
 
     var pair = try TestSocketPair.init(io);
@@ -1135,7 +1213,7 @@ test "池：入队与出队保持顺序，close 关闭排队连接" {
 test "池：start 启动的 worker 消费连接并被 deinit join" {
     const io = std.testing.io;
 
-    var pool = try Pool.init(std.testing.allocator, io, 1, 1);
+    var pool = try Pool.init(std.testing.allocator, io, 1, 1, null);
     try pool.start();
     defer pool.deinit();
 
@@ -1179,7 +1257,7 @@ test "waitForInput：空闲超时返回 false，数据到达返回 true" {
     var reader = pair.server.reader(io, &read_buffer);
 
     // 对端不说话：超过 50ms 必须放弃等待。
-    try std.testing.expect(!waitForInput(io, pair.server, &reader.interface, 50));
+    try std.testing.expect(!waitForInput(io, pair.server, &reader.interface, 50, null));
 
     // 对端写入后立即可读。
     var write_buffer: [16]u8 = undefined;
@@ -1187,10 +1265,10 @@ test "waitForInput：空闲超时返回 false，数据到达返回 true" {
     try writer.interface.writeAll("x");
     try writer.interface.flush();
 
-    try std.testing.expect(waitForInput(io, pair.server, &reader.interface, 500));
+    try std.testing.expect(waitForInput(io, pair.server, &reader.interface, 500, null));
 
     // 未设置超时（0）时直接放行，不阻塞。
-    try std.testing.expect(waitForInput(io, pair.server, &reader.interface, 0));
+    try std.testing.expect(waitForInput(io, pair.server, &reader.interface, 0, null));
 }
 
 test "DeadlineWriter：正常写入与对端不读时超时" {
@@ -1201,7 +1279,7 @@ test "DeadlineWriter：正常写入与对端不读时超时" {
 
     // 正常写入：对端读走数据。
     var write_buffer: [256]u8 = undefined;
-    var writer = DeadlineWriter.init(io, pair.server.socket.handle, &write_buffer, 100);
+    var writer = DeadlineWriter.init(io, pair.server.socket.handle, &write_buffer, 100, null);
     try writer.interface.writeAll("hello");
     try writer.interface.flush();
 
@@ -1220,7 +1298,7 @@ test "DeadlineWriter：正常写入与对端不读时超时" {
         std.mem.asBytes(&small_send_buffer),
     );
 
-    var blocked_writer = DeadlineWriter.init(io, pair.server.socket.handle, &write_buffer, 20);
+    var blocked_writer = DeadlineWriter.init(io, pair.server.socket.handle, &write_buffer, 20, null);
     const payload: [4096]u8 = @splat('x');
     var sent: usize = 0;
     var failed = false;
@@ -1279,7 +1357,7 @@ test "stop：drain 到期强制 shutdown 在册连接" {
     var pair = try TestSocketPair.init(io);
     defer pair.deinit(io);
 
-    var pool = try Pool.init(std.testing.allocator, io, 1, 1);
+    var pool = try Pool.init(std.testing.allocator, io, 1, 1, null);
     defer pool.deinit();
 
     _ = pool.tryAcquire();
