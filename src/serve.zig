@@ -27,6 +27,8 @@ pub const Stage = protocol.Stage;
 pub const StageResult = protocol.StageResult;
 pub const Pipeline = protocol.Pipeline;
 pub const Options = protocol.Options;
+pub const Metrics = protocol.Metrics;
+pub const StreamBudget = protocol.StreamBudget;
 
 /// 可停止的服务句柄。
 ///
