@@ -224,6 +224,63 @@ pub const StreamBudget = struct {
     }
 };
 
+/// HTTP 传输指标。
+///
+/// 全部为原子计数，可被任意线程并发读写；`snapshot` 生成一次性快照，
+/// 供调用方序列化或打印。指标只做观测，不参与限流决策。
+pub const Metrics = struct {
+    /// 接受过的连接总数。
+    connections_accepted: std.atomic.Value(u64) = .init(0),
+    /// 已关闭的连接总数。
+    connections_closed: std.atomic.Value(u64) = .init(0),
+    /// 进入处理器的请求总数。
+    requests_total: std.atomic.Value(u64) = .init(0),
+    /// 因连接名额耗尽被 503 的请求数。
+    requests_rejected_503: std.atomic.Value(u64) = .init(0),
+    /// 当前活跃的流式响应数。
+    streams_active: std.atomic.Value(u64) = .init(0),
+    /// 因流预算耗尽被 429 的请求数。
+    streams_rejected_429: std.atomic.Value(u64) = .init(0),
+    /// 写超时次数。
+    write_timeouts: std.atomic.Value(u64) = .init(0),
+    /// 读等待超时次数（首次请求与 keep-alive 空闲）。
+    idle_timeouts: std.atomic.Value(u64) = .init(0),
+    /// 连接级错误次数，包含读、写与协议错误。
+    connection_errors: std.atomic.Value(u64) = .init(0),
+    /// 当前排队等待 worker 的连接数。
+    queue_depth: std.atomic.Value(u64) = .init(0),
+
+    /// 一次性快照，字段与计数器一一对应。
+    pub const Snapshot = struct {
+        connections_accepted: u64,
+        connections_closed: u64,
+        requests_total: u64,
+        requests_rejected_503: u64,
+        streams_active: u64,
+        streams_rejected_429: u64,
+        write_timeouts: u64,
+        idle_timeouts: u64,
+        connection_errors: u64,
+        queue_depth: u64,
+    };
+
+    /// 读取当前计数。
+    pub fn snapshot(self: *const Metrics) Snapshot {
+        return .{
+            .connections_accepted = self.connections_accepted.load(.monotonic),
+            .connections_closed = self.connections_closed.load(.monotonic),
+            .requests_total = self.requests_total.load(.monotonic),
+            .requests_rejected_503 = self.requests_rejected_503.load(.monotonic),
+            .streams_active = self.streams_active.load(.monotonic),
+            .streams_rejected_429 = self.streams_rejected_429.load(.monotonic),
+            .write_timeouts = self.write_timeouts.load(.monotonic),
+            .idle_timeouts = self.idle_timeouts.load(.monotonic),
+            .connection_errors = self.connection_errors.load(.monotonic),
+            .queue_depth = self.queue_depth.load(.monotonic),
+        };
+    }
+};
+
 pub const Options = struct {
     /// 要绑定的 `host:port`。
     listen: []const u8,
@@ -260,8 +317,12 @@ pub const Options = struct {
     ///
     /// 超限时 `.stream` 响应在开始流式前返回 429，普通请求不受影响。
     max_streams: usize = 0,
-    /// 由 `run()` 按 `max_streams` 创建并注入；调用方不要设置。
+    /// 由 `start()` 按 `max_streams` 创建并注入；调用方不要设置。
     stream_budget: ?*StreamBudget = null,
+    /// 可选的传输指标；为空时不统计。
+    ///
+    /// 指针由调用方持有，必须比 Server 活得久，直到 deinit 完成。
+    metrics: ?*Metrics = null,
     handler: Handler,
 };
 
@@ -349,4 +410,20 @@ test "StreamBudget：占用、超限与释放" {
     try std.testing.expectEqual(@as(usize, 1), budget.count());
     try std.testing.expect(budget.tryAcquire());
     try std.testing.expectEqual(@as(usize, 2), budget.count());
+}
+
+test "Metrics：计数与快照" {
+    var metrics = Metrics{};
+
+    _ = metrics.connections_accepted.fetchAdd(3, .monotonic);
+    _ = metrics.requests_total.fetchAdd(2, .monotonic);
+    _ = metrics.streams_active.fetchAdd(1, .monotonic);
+    _ = metrics.streams_rejected_429.fetchAdd(4, .monotonic);
+
+    const snap = metrics.snapshot();
+    try std.testing.expectEqual(@as(u64, 3), snap.connections_accepted);
+    try std.testing.expectEqual(@as(u64, 2), snap.requests_total);
+    try std.testing.expectEqual(@as(u64, 1), snap.streams_active);
+    try std.testing.expectEqual(@as(u64, 4), snap.streams_rejected_429);
+    try std.testing.expectEqual(@as(u64, 0), snap.write_timeouts);
 }
