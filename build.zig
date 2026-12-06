@@ -41,4 +41,13 @@ pub fn build(b: *std.Build) void {
 
     const router_test = b.addTest(.{ .root_module = http_router });
     test_step.dependOn(&b.addRunArtifact(router_test).step);
+
+    const http3_tests = b.createModule(.{
+        .root_source_file = b.path("src/http3.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "httpx", .module = httpx_mod }},
+    });
+    const http3_test = b.addTest(.{ .root_module = http3_tests });
+    test_step.dependOn(&b.addRunArtifact(http3_test).step);
 }

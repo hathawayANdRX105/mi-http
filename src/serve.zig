@@ -14,6 +14,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const h2 = @import("http2.zig");
+const h3 = @import("http3.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -46,6 +47,11 @@ pub const Server = struct {
     stream_budget: ?*protocol.StreamBudget,
     /// 接受循环是否仍在运行；stop 置 false 后 accept 错误不再上抛。
     running: std.atomic.Value(bool) = .init(true),
+    /// HTTP/3 线程；启用 h3 时存在，deinit 时 join。
+    h3_thread: ?std.Thread = null,
+    /// HTTP/3 停止标志：stop 置位后 h3 线程在至多一个 feedPumped 量子
+    /// 内退出，deinit 的 join 不会卡在活跃 QUIC 连接上。
+    h3_stop: std.atomic.Value(bool) = .init(false),
 
     /// 阻塞跑接受循环直到 `stop`。
     ///
@@ -102,6 +108,8 @@ pub const Server = struct {
     pub fn stop(self: *Server, drain_ms: u64) void {
         if (!self.running.swap(false, .acq_rel)) return;
 
+        self.h3_stop.store(true, .release);
+
         const deadline = std.Io.Timestamp.now(self.io, .awake);
 
         while (self.pool.inFlight() > 0) {
@@ -118,6 +126,7 @@ pub const Server = struct {
 
     /// 释放 listener 与连接池；只能在 `serve` 返回后调用。
     pub fn deinit(self: *Server) void {
+        if (self.h3_thread) |thread| thread.join();
         self.listener.deinit(self.io);
         self.pool.deinit();
         if (self.stream_budget) |budget| self.allocator.destroy(budget);
@@ -163,7 +172,45 @@ pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
     errdefer server.pool.deinit();
     try server.pool.start();
 
+    // HTTP/3 走独立线程：UDP 端点与 TLS 握手不经过 TCP 接受循环。
+    if (options.http3) |http3_options| {
+        const udp_port = if (http3_options.udp_port != 0)
+            http3_options.udp_port
+        else
+            listen_port(options.listen);
+
+        errdefer server.h3_thread.?.join();
+        server.h3_thread = try std.Thread.spawn(
+            .{ .stack_size = worker_stack_bytes },
+            h3ThreadMain,
+            .{ a, io, &server.h3_stop, effective_options, http3_options, udp_port },
+        );
+    }
+
     return server;
+}
+
+/// HTTP/3 线程主体：阻塞服务 UDP 端点直到出错。
+fn h3ThreadMain(
+    a: Allocator,
+    io: std.Io,
+    stop: *std.atomic.Value(bool),
+    options: Options,
+    http3_options: protocol.Http3Options,
+    udp_port: u16,
+) void {
+    h3.serve(a, io, stop, options, .{
+        .cert_pem = http3_options.cert_pem,
+        .key_pem = http3_options.key_pem,
+    }, udp_port, .{}) catch |err| {
+        std.log.err("http3 服务退出：{s}", .{@errorName(err)});
+    };
+}
+
+/// 读取监听串里的端口；解析失败时返回 0（UDP 端点用临时端口）。
+fn listen_port(listen: []const u8) u16 {
+    const addr = parseListen(listen) catch return 0;
+    return addr.getPort();
 }
 
 /// 绑定 `options.listen`，应答连接直到进程停止；等价于 start + serve。
