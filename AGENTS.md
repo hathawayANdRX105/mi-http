@@ -2,7 +2,7 @@
 
 - 本仓是基础库：源码、测试与文档不得出现任何应用专有名词或具体路由示例。
 - 只依赖 std 与 httpx；不得反向依赖任何应用。
-- 对外模块名固定为 `http_serve`，包名固定为 `mi_http`。
+- 对外模块名固定为 `http_serve` 与 `http_router`，包名固定为 `mi_http`。
 - 修改后运行 `zig fmt --check src build.zig` 与 `zig build test`。
 - AOCI 条目随源码变更更新；不得手编索引。
 

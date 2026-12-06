@@ -19,7 +19,14 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "httpx", .module = httpx_mod }},
     });
 
-    var test_step = b.step("test", "Run HTTP transport tests");
+    // 通用路径路由器：不依赖 httpx，也不认识业务 handler 的具体类型。
+    const http_router = b.addModule("http_router", .{
+        .root_source_file = b.path("src/router.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    var test_step = b.step("test", "Run HTTP transport and router tests");
     const tests = b.addTest(.{ .root_module = http_serve });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
@@ -31,4 +38,7 @@ pub fn build(b: *std.Build) void {
     });
     const http2_test = b.addTest(.{ .root_module = http2_tests });
     test_step.dependOn(&b.addRunArtifact(http2_test).step);
+
+    const router_test = b.addTest(.{ .root_module = http_router });
+    test_step.dependOn(&b.addRunArtifact(router_test).step);
 }
