@@ -88,7 +88,7 @@ const ServerStream = struct {
 };
 
 /// 连接级簿记。
-const ServerCtx = struct {
+const ConnectionState = struct {
     allocator: Allocator,
     session: *Session,
     options: ServerOptions,
@@ -97,7 +97,7 @@ const ServerCtx = struct {
     streams: std.AutoHashMap(u31, *ServerStream),
     ready: std.ArrayList(u31) = .empty,
 
-    fn deinit(self: *ServerCtx) void {
+    fn deinit(self: *ConnectionState) void {
         var it = self.streams.valueIterator();
         while (it.next()) |sp| sp.*.deinit();
 
@@ -105,10 +105,11 @@ const ServerCtx = struct {
         self.ready.deinit(self.allocator);
     }
 
-    fn getOrCreate(self: *ServerCtx, sid: u31) !*ServerStream {
+    fn getOrCreate(self: *ConnectionState, sid: u31) !*ServerStream {
         if (self.streams.get(sid)) |st| return st;
 
         const st = try self.allocator.create(ServerStream);
+        errdefer self.allocator.destroy(st);
         st.* = .{
             .sid = sid,
             .allocator = self.allocator,
@@ -119,7 +120,7 @@ const ServerCtx = struct {
         return st;
     }
 
-    fn remove(self: *ServerCtx, sid: u31) void {
+    fn remove(self: *ConnectionState, sid: u31) void {
         if (self.streams.fetchRemove(sid)) |kv| kv.value.deinit();
     }
 
@@ -127,7 +128,7 @@ const ServerCtx = struct {
     ///
     /// 流式响应由本进程的事件源驱动，拉取一块就可以继续写；窗口耗尽
     /// 的流必须回到 read 等客户端确认。
-    fn hasSendable(self: *ServerCtx) bool {
+    fn hasSendable(self: *ConnectionState) bool {
         var it = self.streams.valueIterator();
         while (it.next()) |sp| {
             if (!sp.*.responsePending) continue;
@@ -151,7 +152,7 @@ fn appendCopiedHeader(a: Allocator, list: *std.ArrayList(protocol.Header), name:
 }
 
 fn svrOnHeaders(ctx: ?*anyopaque, sid: u31, flds: []hpack.HeaderField, endStream: bool) anyerror!void {
-    const s: *ServerCtx = @ptrCast(@alignCast(ctx.?));
+    const s: *ConnectionState = @ptrCast(@alignCast(ctx.?));
     const st = try s.getOrCreate(sid);
     if (st.headersSeen) return;
 
@@ -185,7 +186,7 @@ fn svrOnHeaders(ctx: ?*anyopaque, sid: u31, flds: []hpack.HeaderField, endStream
 }
 
 fn svrOnData(ctx: ?*anyopaque, sid: u31, data: []const u8) anyerror!void {
-    const s: *ServerCtx = @ptrCast(@alignCast(ctx.?));
+    const s: *ConnectionState = @ptrCast(@alignCast(ctx.?));
     const st = try s.getOrCreate(sid);
     if (st.tooLarge) return;
 
@@ -199,7 +200,7 @@ fn svrOnData(ctx: ?*anyopaque, sid: u31, data: []const u8) anyerror!void {
 }
 
 fn svrOnStreamEnd(ctx: ?*anyopaque, sid: u31) anyerror!void {
-    const s: *ServerCtx = @ptrCast(@alignCast(ctx.?));
+    const s: *ConnectionState = @ptrCast(@alignCast(ctx.?));
     const st = try s.getOrCreate(sid);
     st.requestEnded = true;
 
@@ -207,11 +208,11 @@ fn svrOnStreamEnd(ctx: ?*anyopaque, sid: u31) anyerror!void {
 }
 
 fn svrOnReset(ctx: ?*anyopaque, sid: u31, _: u32) void {
-    const s: *ServerCtx = @ptrCast(@alignCast(ctx.?));
+    const s: *ConnectionState = @ptrCast(@alignCast(ctx.?));
     s.remove(sid);
 }
 
-fn markReady(s: *ServerCtx, sid: u31) !void {
+fn markReady(s: *ConnectionState, sid: u31) !void {
     const st = try s.getOrCreate(sid);
     if (!st.requestEnded) return;
 
@@ -233,17 +234,17 @@ pub fn serveStream(allocator: Allocator, io: StreamIo, options: ServerOptions, p
     io.writeAll(session.outbound.items) catch return error.WriteFailed;
     session.outbound.clearRetainingCapacity();
 
-    var ctx = ServerCtx{
+    var conn_state = ConnectionState{
         .allocator = allocator,
         .session = &session,
         .options = options,
         .peer = peer,
         .streams = std.AutoHashMap(u31, *ServerStream).init(allocator),
     };
-    defer ctx.deinit();
+    defer conn_state.deinit();
 
     session.cbs = .{
-        .ctx = &ctx,
+        .ctx = &conn_state,
         .onHeaders = svrOnHeaders,
         .onData = svrOnData,
         .onStreamEnd = svrOnStreamEnd,
@@ -260,16 +261,16 @@ pub fn serveStream(allocator: Allocator, io: StreamIo, options: ServerOptions, p
     var buf: [16 * 1024]u8 = undefined;
     while (!session.closed) {
         // 1. 对请求已完整的流生成响应。
-        try dispatchReady(&ctx);
+        try dispatchReady(&conn_state);
 
         // 2. 按窗口发送排队的响应体。
-        try drainResponses(&ctx);
+        try drainResponses(&conn_state);
 
         // 3. 刷新控制帧（SETTINGS ACK、WINDOW_UPDATE、RST）。
         try flushOutbound(&session, io);
 
         // 4. 还有可以立即发送的数据时继续发送，不要阻塞在 read。
-        if (ctx.hasSendable()) continue;
+        if (conn_state.hasSendable()) continue;
 
         // 5. 继续读取。
         const n = io.read(&buf) catch break;
@@ -291,10 +292,10 @@ fn flushOutbound(session: *Session, io: StreamIo) !void {
 }
 
 /// 为每个请求已完整的流生成响应头。
-fn dispatchReady(ctx: *ServerCtx) !void {
-    while (ctx.ready.items.len > 0) {
-        const sid = ctx.ready.orderedRemove(0);
-        const st = ctx.streams.get(sid) orelse continue;
+fn dispatchReady(state: *ConnectionState) !void {
+    while (state.ready.items.len > 0) {
+        const sid = state.ready.orderedRemove(0);
+        const st = state.streams.get(sid) orelse continue;
         if (st.responsePending) continue;
 
         var resp: protocol.Response = undefined;
@@ -307,9 +308,9 @@ fn dispatchReady(ctx: *ServerCtx) !void {
                 .path = st.path.items,
                 .headers = st.hdrs.items,
                 .body = st.body.items,
-                .peer = ctx.peer,
+                .peer = state.peer,
             };
-            resp = ctx.options.handler.handle(st.arena.allocator(), request) catch .{ .status = 500 };
+            resp = state.options.handler.handle(st.arena.allocator(), request) catch .{ .status = 500 };
         }
 
         const is_head = std.mem.eql(u8, st.method.items, "HEAD");
@@ -321,11 +322,11 @@ fn dispatchReady(ctx: *ServerCtx) !void {
         const connect_tunnel = is_connect and resp.status < 300;
 
         var fields = std.ArrayList(hpack.HeaderField).empty;
-        defer fields.deinit(ctx.allocator);
+        defer fields.deinit(state.allocator);
 
         var status_buf: [8]u8 = undefined;
         const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch "500";
-        try fields.append(ctx.allocator, .{ .name = ":status", .value = status_str });
+        try fields.append(state.allocator, .{ .name = ":status", .value = status_str });
 
         const send_body = status_allows_body and !is_head and !connect_tunnel;
         const has_stream = resp.body == .stream;
@@ -337,23 +338,26 @@ fn dispatchReady(ctx: *ServerCtx) !void {
                 else => 0,
             };
             const length = length_buf[0..std.fmt.printInt(&length_buf, body_len, 10, .lower, .{})];
-            try fields.append(ctx.allocator, .{ .name = "content-length", .value = length });
+            try fields.append(state.allocator, .{ .name = "content-length", .value = length });
         }
 
         if (resp.content_type) |content_type| {
-            try fields.append(ctx.allocator, .{ .name = "content-type", .value = content_type });
+            try fields.append(state.allocator, .{ .name = "content-type", .value = content_type });
         }
-        for (resp.headers) |h| try appendResponseHeader(ctx, &fields, h);
+        for (resp.headers) |h| try appendResponseHeader(state, &fields, h);
         if (resp.no_store) {
-            try fields.append(ctx.allocator, .{ .name = "cache-control", .value = "no-store" });
+            try fields.append(state.allocator, .{ .name = "cache-control", .value = "no-store" });
         }
         if (!send_body) {
-            try ctx.session.sendHeaders(sid, fields.items, true);
-            ctx.remove(sid);
+            // HEAD/204/304/CONNECT 不发 body：流式响应体在此释放，否则
+            // ByteStream 无人 deinit 直接泄漏。
+            resp.body.deinit();
+            try state.session.sendHeaders(sid, fields.items, true);
+            state.remove(sid);
             continue;
         }
 
-        try ctx.session.sendHeaders(sid, fields.items, false);
+        try state.session.sendHeaders(sid, fields.items, false);
         st.responsePending = true;
 
         switch (resp.body) {
@@ -364,7 +368,7 @@ fn dispatchReady(ctx: *ServerCtx) !void {
             },
             .bytes => |bytes| {
                 // handler 的缓冲可能是 arena，发送前复制一份。
-                st.respBody = try ctx.allocator.dupe(u8, bytes);
+                st.respBody = try state.allocator.dupe(u8, bytes);
                 st.respOffset = 0;
             },
             .empty => {},
@@ -373,7 +377,7 @@ fn dispatchReady(ctx: *ServerCtx) !void {
 }
 
 /// 追加一个响应头，丢弃服务端自管的字段。
-fn appendResponseHeader(ctx: *ServerCtx, fields: *std.ArrayList(hpack.HeaderField), h: protocol.Header) !void {
+fn appendResponseHeader(state: *ConnectionState, fields: *std.ArrayList(hpack.HeaderField), h: protocol.Header) !void {
     if (h.name.len == 0) return;
     if (h.name[0] == ':') return;
     if (std.ascii.eqlIgnoreCase(h.name, "content-length")) return;
@@ -383,64 +387,65 @@ fn appendResponseHeader(ctx: *ServerCtx, fields: *std.ArrayList(hpack.HeaderFiel
     if (std.ascii.eqlIgnoreCase(h.name, "upgrade")) return;
     if (std.ascii.eqlIgnoreCase(h.name, "proxy-connection")) return;
 
-    try fields.append(ctx.allocator, .{ .name = h.name, .value = h.value });
+    try fields.append(state.allocator, .{ .name = h.name, .value = h.value });
 }
 
 /// 按流量控制窗口发送响应体。
 ///
 /// `sendData` 返回实际发送字节数；0 表示窗口耗尽，需要等客户端的
 /// WINDOW_UPDATE，因此保留状态回到会话循环继续读帧。
-fn drainResponses(ctx: *ServerCtx) !void {
+fn drainResponses(state: *ConnectionState) !void {
     // 迭代中删除会破坏 AutoHashMap 的迭代器，先收集 sid。
     var ids = std.ArrayList(u31).empty;
-    defer ids.deinit(ctx.allocator);
+    defer ids.deinit(state.allocator);
 
-    var it = ctx.streams.valueIterator();
+    var it = state.streams.valueIterator();
     while (it.next()) |sp| {
-        if (sp.*.responsePending) try ids.append(ctx.allocator, sp.*.sid);
+        if (sp.*.responsePending) try ids.append(state.allocator, sp.*.sid);
     }
 
     for (ids.items) |sid| {
-        const st = ctx.streams.get(sid) orelse continue;
+        const st = state.streams.get(sid) orelse continue;
 
         if (st.respStream) |*stream| {
             // 先发完上一块未发送的剩余部分。
             if (st.respChunk) |chunk| {
-                const n = try ctx.session.sendData(sid, chunk[st.respChunkOffset..], false);
+                const n = try state.session.sendData(sid, chunk[st.respChunkOffset..], false);
                 st.respChunkOffset += n;
                 st.windowBlocked = n == 0;
                 if (n == 0) continue;
 
                 if (st.respChunkOffset >= chunk.len) {
-                    ctx.allocator.free(chunk);
+                    state.allocator.free(chunk);
                     st.respChunk = null;
                     st.respChunkOffset = 0;
                 }
             }
             if (st.respChunk != null) continue;
 
-            const next_chunk = stream.next() catch |err| {
-                // 流本身出错：结束这条流，避免 worker 卡住。
+            const next_chunk = stream.next() catch {
+                // 流本身出错：RST 这条流并继续服务其他多路复用流，
+                // 终止整条连接会丢弃与之无关的流。
                 stream.deinit();
                 st.respStream = null;
-                _ = ctx.session.sendData(sid, "", true) catch {};
-                ctx.remove(sid);
-                return err;
+                _ = state.session.sendData(sid, "", true) catch {};
+                state.remove(sid);
+                continue;
             };
 
             if (next_chunk) |data| {
                 if (data.len == 0) continue;
 
                 // 块的借用只在下次 next() 前有效，复制后再分片发送。
-                const owned = try ctx.allocator.dupe(u8, data);
+                const owned = try state.allocator.dupe(u8, data);
                 st.respChunk = owned;
                 st.respChunkOffset = 0;
 
-                const n = try ctx.session.sendData(sid, owned, false);
+                const n = try state.session.sendData(sid, owned, false);
                 st.respChunkOffset += n;
                 st.windowBlocked = n == 0;
                 if (st.respChunkOffset >= owned.len) {
-                    ctx.allocator.free(owned);
+                    state.allocator.free(owned);
                     st.respChunk = null;
                     st.respChunkOffset = 0;
                 }
@@ -450,28 +455,28 @@ fn drainResponses(ctx: *ServerCtx) !void {
             // 流结束：空 DATA 帧带 END_STREAM。
             stream.deinit();
             st.respStream = null;
-            _ = try ctx.session.sendData(sid, "", true);
-            ctx.remove(sid);
+            _ = try state.session.sendData(sid, "", true);
+            state.remove(sid);
             continue;
         }
 
         const body = st.respBody orelse continue;
         if (st.respOffset >= body.len) {
-            ctx.allocator.free(body);
+            state.allocator.free(body);
             st.respBody = null;
-            ctx.remove(sid);
+            state.remove(sid);
             continue;
         }
 
-        const n = try ctx.session.sendData(sid, body[st.respOffset..], true);
+        const n = try state.session.sendData(sid, body[st.respOffset..], true);
         st.respOffset += n;
         st.windowBlocked = n == 0;
         if (n == 0) continue;
 
         if (st.respOffset >= body.len) {
-            ctx.allocator.free(body);
+            state.allocator.free(body);
             st.respBody = null;
-            ctx.remove(sid);
+            state.remove(sid);
         }
     }
 }
