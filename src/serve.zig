@@ -49,6 +49,9 @@ pub const Server = struct {
     running: std.atomic.Value(bool) = .init(true),
     /// HTTP/3 线程；启用 h3 时存在，deinit 时 join。
     h3_thread: ?std.Thread = null,
+    /// HTTP/3 停止标志：stop 置位后 h3 线程在至多一个 feedPumped 量子
+    /// 内退出，deinit 的 join 不会卡在活跃 QUIC 连接上。
+    h3_stop: std.atomic.Value(bool) = .init(false),
 
     /// 阻塞跑接受循环直到 `stop`。
     ///
@@ -104,6 +107,8 @@ pub const Server = struct {
     /// `drain_ms` 为 0 表示立即强制关闭所有在册连接。重复调用是幂等的。
     pub fn stop(self: *Server, drain_ms: u64) void {
         if (!self.running.swap(false, .acq_rel)) return;
+
+        self.h3_stop.store(true, .release);
 
         const deadline = std.Io.Timestamp.now(self.io, .awake);
 
@@ -178,7 +183,7 @@ pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
         server.h3_thread = try std.Thread.spawn(
             .{ .stack_size = worker_stack_bytes },
             h3ThreadMain,
-            .{ a, io, effective_options, http3_options, udp_port },
+            .{ a, io, &server.h3_stop, effective_options, http3_options, udp_port },
         );
     }
 
@@ -189,11 +194,12 @@ pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
 fn h3ThreadMain(
     a: Allocator,
     io: std.Io,
+    stop: *std.atomic.Value(bool),
     options: Options,
     http3_options: protocol.Http3Options,
     udp_port: u16,
 ) void {
-    h3.serve(a, io, options, .{
+    h3.serve(a, io, stop, options, .{
         .cert_pem = http3_options.cert_pem,
         .key_pem = http3_options.key_pem,
     }, udp_port, .{}) catch |err| {
