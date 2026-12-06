@@ -1,8 +1,12 @@
-//! 通用 HTTP 路径索引。
+//! 通用 HTTP 路由器。
 //!
-//! 本模块只做“方法 + 路径模板 -> 路由下标 + 路径参数”，不保存 handler、
-//! 不保存 meta、不碰 HTTP 解码、认证、数据库或任何业务词汇。handler 与
-//! meta 由调用方放在自己的顶层路由表里，按相同顺序与 `templates()` 对齐。
+//! 本模块负责“方法 + 路径模板 -> handler + 路径参数”。业务路由表直接携带
+//! handler 与调用方定义的 `meta`，产品入口把若干组路由表交给 `Router.init`；
+//! 路由器自己持有段树、路径副本与路由条目。它不碰 HTTP 解码、认证、数据库
+//! 或任何业务词汇，`meta` 的含义由调用方解释。
+//!
+//! 只关心路径匹配的调用方可以直接用底层的 `PathIndex`；业务产品用
+//! `Router` 即可，不必自己组装索引。
 //!
 //! 匹配结构是段树 segment trie。静态段优先，其次 `:param`，最后
 //! `*catch-all`。静态分支失败时会回溯到参数分支。
@@ -376,6 +380,178 @@ pub const PathIndex = struct {
     }
 };
 
+/// 传输层与业务层共享的请求头。
+pub const Header = struct {
+    /// 头名，按 HTTP 惯例大小写不敏感比较。
+    name: []const u8,
+    /// 头值。
+    value: []const u8,
+};
+
+/// 路由器交给 handler 的请求。
+///
+/// 只包含传输层的通用字段。业务上下文（数据库句柄、认证结果、配置）放在
+/// `context` 里，由调用方解释；路由器不读取它。
+pub const Request = struct {
+    /// HTTP 方法。
+    method: Method,
+    /// 不含查询串的路径。
+    path: []const u8,
+    /// 原始查询串，不含 `?`。
+    query: []const u8 = "",
+    /// 请求头。
+    headers: []const Header = &.{},
+    /// 请求体。
+    body: []const u8 = "",
+    /// 调用方上下文。
+    context: ?*anyopaque = null,
+
+    /// 按名字取请求头，大小写不敏感；不存在返回 null。
+    pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
+        for (self.headers) |candidate| {
+            if (std.ascii.eqlIgnoreCase(candidate.name, name)) return candidate.value;
+        }
+        return null;
+    }
+};
+
+/// 通用流式响应体。
+pub const Stream = struct {
+    /// 流状态。
+    context: *anyopaque,
+    /// 取下一块；null 表示结束。
+    next_fn: *const fn (context: *anyopaque) anyerror!?[]const u8,
+    /// 释放流状态；只能调用一次。
+    deinit_fn: *const fn (context: *anyopaque) void,
+};
+
+/// 路由器接受的响应。
+pub const Response = struct {
+    /// HTTP 状态码。
+    status: u16 = 200,
+    /// 响应类型。null 表示不设置 content-type。
+    content_type: ?[]const u8 = null,
+    /// 一次性响应体。
+    body: []const u8 = "",
+    /// 拉取式流式体。null 表示非流式响应。
+    stream: ?Stream = null,
+};
+
+/// 业务 handler。
+///
+/// `params` 由路由器提取，生命周期与本次请求一致。
+pub const Handler = *const fn (
+    a: std.mem.Allocator,
+    req: *const Request,
+    params: *const PathParams,
+) anyerror!Response;
+
+/// 一条已注册的路由。
+pub const Route = struct {
+    /// 该路由接受的 HTTP 方法。
+    method: Method,
+    /// 以 `/` 开头的路径模板；由路由器持有。
+    path: []const u8,
+    /// 直接调用的业务 handler。
+    handler: Handler,
+    /// 调用方定义的标记，路由器不解释。认证策略可放这里。
+    meta: u32 = 0,
+};
+
+/// 一次路由命中。
+pub const Match = struct {
+    /// 命中的路由。
+    route: *const Route,
+    /// 本次请求提取出的路径参数。
+    params: PathParams,
+};
+
+/// 路由器：注册一组业务路由并负责路径匹配。
+///
+/// `Router` 拥有路由路径与段树。`init` 后按指针传递，不要按值复制，
+/// 否则两个副本各自 `deinit` 会重复释放。
+pub const Router = struct {
+    allocator: std.mem.Allocator,
+    path_index: PathIndex,
+    route_entries: []Route,
+    route_count: usize,
+
+    /// 用若干组路由构造路由器。
+    ///
+    /// `groups` 的顺序决定 `routes()` 的顺序。每条路由的 `path` 会被复制
+    /// 并由路由器持有，因此调用方的静态路由表可以在 `init` 后释放。
+    ///
+    /// 错误：`InitError` 中的路径/冲突错误，以及 `OutOfMemory`。任何错误
+    /// 都不会留下已获取的资源。
+    pub fn init(allocator: std.mem.Allocator, groups: []const []const Route) InitError!Router {
+        var total: usize = 0;
+        for (groups) |group| total += group.len;
+
+        const route_templates = try allocator.alloc(RouteTemplate, total);
+        defer allocator.free(route_templates);
+
+        var route_index: usize = 0;
+        for (groups) |group| {
+            for (group) |route| {
+                route_templates[route_index] = .{ .method = route.method, .path = route.path };
+                route_index += 1;
+            }
+        }
+
+        var path_index = try PathIndex.init(allocator, &.{route_templates});
+        errdefer path_index.deinit();
+
+        const route_entries = try allocator.alloc(Route, total);
+        route_index = 0;
+        for (groups) |group| {
+            for (group) |route| {
+                route_entries[route_index] = .{
+                    .method = route.method,
+                    .path = path_index.templates()[route_index].path,
+                    .handler = route.handler,
+                    .meta = route.meta,
+                };
+                route_index += 1;
+            }
+        }
+
+        return .{
+            .allocator = allocator,
+            .path_index = path_index,
+            .route_entries = route_entries,
+            .route_count = total,
+        };
+    }
+
+    /// 释放全部路由、路径副本与段树。只能对 `init` 成功的实例调用一次。
+    pub fn deinit(self: *Router) void {
+        self.path_index.deinit();
+        self.allocator.free(self.route_entries);
+    }
+
+    /// 注册顺序的全部路由。
+    pub fn routes(self: *const Router) []const Route {
+        return self.route_entries[0..self.route_count];
+    }
+
+    /// 路径 -> 路由 + 参数。HEAD 没有显式路由时回退到 GET。
+    ///
+    /// `path` 必须不含 query/fragment 且以 `/` 开头。返回参数的切片借用
+    /// `path`，调用方必须保证路径在读取参数期间有效。
+    pub fn match(self: *const Router, method: Method, path: []const u8) ?Match {
+        const matched = self.path_index.match(method, path) orelse return null;
+        return Match{
+            .route = &self.route_entries[matched.template_index],
+            .params = matched.params,
+        };
+    }
+
+    /// 该路径允许的方法。GET 存在时自动包含 HEAD。
+    pub fn allowedMethods(self: *const Router, path: []const u8) MethodSet {
+        return self.path_index.allowedMethods(path);
+    }
+};
+
 fn matchNode(
     node: *const PathNode,
     path: []const u8,
@@ -441,6 +617,91 @@ fn splitPath(
         pos = slash + 1;
     }
     return count;
+}
+
+fn testHandlerList(a: std.mem.Allocator, req: *const Request, params: *const PathParams) !Response {
+    _ = a;
+    _ = req;
+    _ = params;
+    return .{ .status = 200, .body = "list" };
+}
+
+fn testHandlerGet(a: std.mem.Allocator, req: *const Request, params: *const PathParams) !Response {
+    _ = a;
+    _ = req;
+    _ = params;
+    return .{ .status = 200, .body = "get" };
+}
+
+fn testHandlerCreate(a: std.mem.Allocator, req: *const Request, params: *const PathParams) !Response {
+    _ = a;
+    _ = req;
+    _ = params;
+    return .{ .status = 201, .body = "create" };
+}
+
+const router_test_list = [_]Route{
+    .{ .method = .get, .path = "/items", .handler = testHandlerList, .meta = 1 },
+    .{ .method = .get, .path = "/items/:id", .handler = testHandlerGet, .meta = 2 },
+};
+
+const router_test_write = [_]Route{
+    .{ .method = .post, .path = "/items", .handler = testHandlerCreate, .meta = 3 },
+};
+
+const router_test_groups = [_][]const Route{ &router_test_list, &router_test_write };
+
+test "Router 组装多组路由并保留 handler 与 meta" {
+    var router = try Router.init(std.testing.allocator, &router_test_groups);
+    defer router.deinit();
+
+    const registered = router.routes();
+    try std.testing.expectEqual(3, registered.len);
+    try std.testing.expectEqualStrings("/items", registered[0].path);
+    try std.testing.expectEqualStrings("/items/:id", registered[1].path);
+    try std.testing.expectEqualStrings("/items", registered[2].path);
+
+    const list_match = router.match(.get, "/items") orelse return error.TestExpectedMatch;
+    try std.testing.expect(list_match.route.handler == testHandlerList);
+    try std.testing.expectEqual(1, list_match.route.meta);
+
+    const get_match = router.match(.get, "/items/42") orelse return error.TestExpectedMatch;
+    try std.testing.expect(get_match.route.handler == testHandlerGet);
+    try std.testing.expectEqual(2, get_match.route.meta);
+    try std.testing.expectEqualStrings("42", get_match.params.get("id").?);
+
+    const create_match = router.match(.post, "/items") orelse return error.TestExpectedMatch;
+    try std.testing.expect(create_match.route.handler == testHandlerCreate);
+    try std.testing.expectEqual(3, create_match.route.meta);
+}
+
+test "Router 的 allowedMethods 与路径参数来自同一棵树" {
+    var router = try Router.init(std.testing.allocator, &router_test_groups);
+    defer router.deinit();
+
+    const allowed = router.allowedMethods("/items");
+    try std.testing.expect(allowed.has(.get));
+    try std.testing.expect(allowed.has(.post));
+    try std.testing.expect(allowed.has(.head));
+    try std.testing.expect(!allowed.has(.delete));
+}
+
+fn initRouterThenDeinit(allocator: std.mem.Allocator) !void {
+    var router = try Router.init(allocator, &router_test_groups);
+    router.deinit();
+}
+
+test "Router.init 的分配失败路径释放已获取资源" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initRouterThenDeinit, .{});
+}
+
+test "Router 空路由表可以初始化和释放" {
+    const empty_groups = [_][]const Route{};
+    var router = try Router.init(std.testing.allocator, &empty_groups);
+    defer router.deinit();
+
+    try std.testing.expectEqual(0, router.routes().len);
+    try std.testing.expect(router.match(.get, "/") == null);
 }
 
 test "静态段优先于参数段" {
