@@ -14,7 +14,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const h2 = @import("http2.zig");
-const h3 = @import("h3_server.zig");
+const h3 = @import("http3.zig");
 
 const Allocator = std.mem.Allocator;
 
