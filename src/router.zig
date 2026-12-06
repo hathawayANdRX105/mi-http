@@ -455,7 +455,8 @@ pub const Route = struct {
     /// 直接调用的业务 handler。
     handler: Handler,
     /// 调用方定义的标记，路由器不解释。认证策略可放这里。
-    meta: u32 = 0,
+    /// 必填：没有默认值，避免漏写时静默落到默认权限。
+    meta: u32,
 };
 
 /// 一次路由命中。
