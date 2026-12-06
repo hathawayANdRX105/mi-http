@@ -14,7 +14,6 @@
         "build.zig",
         "build.zig.zon",
         "src",
-        "README.md",
         "AGENTS.md",
     },
 }
