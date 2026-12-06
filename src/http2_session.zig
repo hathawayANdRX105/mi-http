@@ -1,11 +1,12 @@
-//! h2c 服务端桥接：在 httpx 的 Session 协议引擎上实现多路复用与流式响应。
+//! h2c 会话循环：在 httpx 的 Session 协议引擎上实现多路复用与流式响应。
 //!
 //! 代码改编自 httpx.zig `protocols/http2/transport.zig` 的服务端部分
 //! （MIT，见 NOTICE），去掉了客户端、TLS 与 TCP 监听，只保留
 //! `serveStream` 需要的会话循环，并新增流式响应出口。
 //!
-//! 与上游的差异：`HandlerResponse.body` 支持拉取式流，响应体按窗口
-//! 逐块发送，窗口耗尽时回到会话循环等待 WINDOW_UPDATE。
+//! 与上游的差异：请求与响应直接使用 [`protocol`] 词汇（Request/Response/
+//! ByteStream）；handler 返回拉取式流时，响应体按窗口逐块发送，窗口
+//! 耗尽时回到会话循环等待 WINDOW_UPDATE。
 
 const std = @import("std");
 const httpx = @import("httpx");
@@ -14,53 +15,30 @@ const protocol = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 const Session = httpx.protocols.http2.Session;
 const hpack = httpx.protocols.http2.hpack;
-pub const Header = httpx.headers.Header;
-
 /// 单个请求体上限，超限返回 413。
 pub const max_body_size: usize = 16 * 1024;
 
-/// 抽象字节流：调用方把 socket（或测试通道）适配成读/写回调。
-pub const ByteStream = struct {
+/// socket（或测试通道）适配成会话循环需要的读写端口。
+///
+/// 与 [`protocol.ByteStream`]（响应体流，pull 式）区分：这里是传输侧的
+/// 读写对。
+pub const StreamIo = struct {
     ctx: ?*anyopaque,
     readFn: *const fn (ctx: ?*anyopaque, buf: []u8) anyerror!usize,
     writeAllFn: *const fn (ctx: ?*anyopaque, bytes: []const u8) anyerror!void,
 
-    pub fn read(self: ByteStream, buf: []u8) !usize {
+    pub fn read(self: StreamIo, buf: []u8) !usize {
         return self.readFn(self.ctx, buf);
     }
 
-    pub fn writeAll(self: ByteStream, bytes: []const u8) !void {
+    pub fn writeAll(self: StreamIo, bytes: []const u8) !void {
         return self.writeAllFn(self.ctx, bytes);
     }
 };
 
-/// 响应体：整段字节或拉取式流。
-pub const Body = union(enum) {
-    empty,
-    bytes: []const u8,
-    stream: protocol.ByteStream,
-};
-
-/// handler 返回的响应。
-pub const HandlerResponse = struct {
-    status: u16 = 200,
-    headers: []const Header = &.{},
-    body: Body = .empty,
-};
-
-pub const HandlerFn = *const fn (
-    ctx: ?*anyopaque,
-    allocator: Allocator,
-    method: []const u8,
-    path: []const u8,
-    headers: []const Header,
-    body: []const u8,
-) anyerror!HandlerResponse;
-
 pub const ServerOptions = struct {
-    handler: HandlerFn,
-    handlerCtx: ?*anyopaque = null,
-    maxBodySize: usize = max_body_size,
+    handler: protocol.Handler,
+    max_body_size: usize = max_body_size,
 };
 
 /// 每条流的状态。
@@ -73,7 +51,7 @@ const ServerStream = struct {
     method: std.ArrayList(u8) = .empty,
     path: std.ArrayList(u8) = .empty,
     authority: std.ArrayList(u8) = .empty,
-    hdrs: std.ArrayList(Header) = .empty,
+    hdrs: std.ArrayList(protocol.Header) = .empty,
     body: std.ArrayList(u8) = .empty,
     headersSeen: bool = false,
     requestEnded: bool = false,
@@ -116,6 +94,8 @@ const ServerCtx = struct {
     allocator: Allocator,
     session: *Session,
     options: ServerOptions,
+    /// 对端 socket 地址文本；由入口从 TCP 连接带上。
+    peer: []const u8 = "",
     streams: std.AutoHashMap(u31, *ServerStream),
     ready: std.ArrayList(u31) = .empty,
 
@@ -162,7 +142,7 @@ const ServerCtx = struct {
     }
 };
 
-fn appendCopiedHeader(a: Allocator, list: *std.ArrayList(Header), name: []const u8, value: []const u8) !void {
+fn appendCopiedHeader(a: Allocator, list: *std.ArrayList(protocol.Header), name: []const u8, value: []const u8) !void {
     const owned_name = try a.dupe(u8, name);
     errdefer a.free(owned_name);
 
@@ -211,7 +191,7 @@ fn svrOnData(ctx: ?*anyopaque, sid: u31, data: []const u8) anyerror!void {
     const st = try s.getOrCreate(sid);
     if (st.tooLarge) return;
 
-    if (data.len > s.options.maxBodySize -| st.body.items.len) {
+    if (data.len > s.options.max_body_size -| st.body.items.len) {
         st.tooLarge = true;
         st.body.clearRetainingCapacity();
         return;
@@ -247,7 +227,7 @@ fn markReady(s: *ServerCtx, sid: u31) !void {
 /// 在已建立的连接上服务 h2 请求，直到关闭或 GOAWAY。
 ///
 /// `initial` 是调用方已经读到的字节（例如协议嗅探读入的前言）。
-pub fn serveStream(allocator: Allocator, io: ByteStream, options: ServerOptions, initial: []const u8) !void {
+pub fn serveStream(allocator: Allocator, io: StreamIo, options: ServerOptions, peer: []const u8, initial: []const u8) !void {
     var session = try Session.init(allocator, .server, .{});
     defer session.deinit();
 
@@ -259,6 +239,7 @@ pub fn serveStream(allocator: Allocator, io: ByteStream, options: ServerOptions,
         .allocator = allocator,
         .session = &session,
         .options = options,
+        .peer = peer,
         .streams = std.AutoHashMap(u31, *ServerStream).init(allocator),
     };
     defer ctx.deinit();
@@ -304,7 +285,7 @@ pub fn serveStream(allocator: Allocator, io: ByteStream, options: ServerOptions,
     }
 }
 
-fn flushOutbound(session: *Session, io: ByteStream) !void {
+fn flushOutbound(session: *Session, io: StreamIo) !void {
     if (session.outbound.items.len == 0) return;
 
     io.writeAll(session.outbound.items) catch return error.WriteFailed;
@@ -318,19 +299,19 @@ fn dispatchReady(ctx: *ServerCtx) !void {
         const st = ctx.streams.get(sid) orelse continue;
         if (st.responsePending) continue;
 
-        var resp: HandlerResponse = undefined;
+        var resp: protocol.Response = undefined;
         if (st.tooLarge) {
             resp = .{ .status = 413 };
         } else {
             _ = st.arena.reset(.retain_capacity);
-            resp = ctx.options.handler(
-                ctx.options.handlerCtx,
-                st.arena.allocator(),
-                st.method.items,
-                st.path.items,
-                st.hdrs.items,
-                st.body.items,
-            ) catch .{ .status = 500 };
+            const request = protocol.Request{
+                .method = st.method.items,
+                .path = st.path.items,
+                .headers = st.hdrs.items,
+                .body = st.body.items,
+                .peer = ctx.peer,
+            };
+            resp = ctx.options.handler.handle(st.arena.allocator(), request) catch .{ .status = 500 };
         }
 
         const is_head = std.mem.eql(u8, st.method.items, "HEAD");
@@ -361,8 +342,13 @@ fn dispatchReady(ctx: *ServerCtx) !void {
             try fields.append(ctx.allocator, .{ .name = "content-length", .value = length });
         }
 
+        if (resp.content_type) |content_type| {
+            try fields.append(ctx.allocator, .{ .name = "content-type", .value = content_type });
+        }
         for (resp.headers) |h| try appendResponseHeader(ctx, &fields, h);
-
+        if (resp.no_store) {
+            try fields.append(ctx.allocator, .{ .name = "cache-control", .value = "no-store" });
+        }
         if (!send_body) {
             try ctx.session.sendHeaders(sid, fields.items, true);
             ctx.remove(sid);
@@ -373,7 +359,11 @@ fn dispatchReady(ctx: *ServerCtx) !void {
         st.responsePending = true;
 
         switch (resp.body) {
-            .stream => |stream| st.respStream = stream,
+            .stream => |stream| {
+                // 流的所有权移交给传输层；置空避免重复 deinit。
+                st.respStream = stream;
+                resp.body = .empty;
+            },
             .bytes => |bytes| {
                 // handler 的缓冲可能是 arena，发送前复制一份。
                 st.respBody = try ctx.allocator.dupe(u8, bytes);
@@ -385,7 +375,7 @@ fn dispatchReady(ctx: *ServerCtx) !void {
 }
 
 /// 追加一个响应头，丢弃服务端自管的字段。
-fn appendResponseHeader(ctx: *ServerCtx, fields: *std.ArrayList(hpack.HeaderField), h: Header) !void {
+fn appendResponseHeader(ctx: *ServerCtx, fields: *std.ArrayList(hpack.HeaderField), h: protocol.Header) !void {
     if (h.name.len == 0) return;
     if (h.name[0] == ':') return;
     if (std.ascii.eqlIgnoreCase(h.name, "content-length")) return;
