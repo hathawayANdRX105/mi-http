@@ -14,6 +14,7 @@ const protocol = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 const quic_conn = httpx.protocols.quic.connection;
 const quic_hs = httpx.protocols.quic.handshake;
+const quic_packet = httpx.protocols.quic.packet;
 const quic_transport = httpx.protocols.quic.transport;
 const h3_conn = httpx.protocols.http3.connection;
 const h3_qpack = httpx.protocols.http3.qpack;
@@ -85,7 +86,7 @@ const RequestState = struct {
 };
 
 /// 连接级簿记：把 QUIC 流事件分派到请求状态。
-const PumpContext = struct {
+const RequestPump = struct {
     io: std.Io,
     allocator: Allocator,
     max_body: usize,
@@ -95,7 +96,7 @@ const PumpContext = struct {
     last_activity_ms: *u64,
     err: ?anyerror = null,
 
-    fn getOrCreate(self: *PumpContext, sid: u64) ?*RequestState {
+    fn getOrCreate(self: *RequestPump, sid: u64) ?*RequestState {
         if (self.requests.get(sid)) |state| return state;
 
         const state = self.allocator.create(RequestState) catch {
@@ -116,7 +117,7 @@ const PumpContext = struct {
         return state;
     }
 
-    fn queue(self: *PumpContext, state: *RequestState) void {
+    fn queue(self: *RequestPump, state: *RequestState) void {
         if (state.queued) return;
 
         state.queued = true;
@@ -127,7 +128,7 @@ const PumpContext = struct {
     }
 
     fn onStream(ctx: ?*anyopaque, sid: u64, data: []const u8, fin: bool) void {
-        const self: *PumpContext = @ptrCast(@alignCast(ctx.?));
+        const self: *RequestPump = @ptrCast(@alignCast(ctx.?));
         self.last_activity_ms.* = @intCast(clock.monotonicMillis(self.io));
 
         self.h3.feedQuic(sid, data, fin) catch {
@@ -155,7 +156,7 @@ const PumpContext = struct {
     fn onHeaders(ctx: ?*anyopaque, sid: u64, fields: []const h3_qpack.FieldLine, interim: bool) void {
         if (interim) return;
 
-        const self: *PumpContext = @ptrCast(@alignCast(ctx.?));
+        const self: *RequestPump = @ptrCast(@alignCast(ctx.?));
         const state = self.getOrCreate(sid) orelse return;
         for (fields) |field| {
             state.fields.append(self.allocator, field) catch {
@@ -166,7 +167,7 @@ const PumpContext = struct {
     }
 
     fn onData(ctx: ?*anyopaque, sid: u64, data: []const u8) void {
-        const self: *PumpContext = @ptrCast(@alignCast(ctx.?));
+        const self: *RequestPump = @ptrCast(@alignCast(ctx.?));
         const state = self.getOrCreate(sid) orelse return;
         if (state.too_large) return;
 
@@ -182,21 +183,21 @@ const PumpContext = struct {
     }
 
     fn onMessageEnd(ctx: ?*anyopaque, sid: u64) void {
-        const self: *PumpContext = @ptrCast(@alignCast(ctx.?));
+        const self: *RequestPump = @ptrCast(@alignCast(ctx.?));
         const state = self.getOrCreate(sid) orelse return;
         state.done = true;
         self.queue(state);
     }
 
     fn onH3Error(ctx: ?*anyopaque, sid: u64, _: httpx.protocols.http3.frame.H3Error) void {
-        const self: *PumpContext = @ptrCast(@alignCast(ctx.?));
+        const self: *RequestPump = @ptrCast(@alignCast(ctx.?));
         const state = self.getOrCreate(sid) orelse return;
         state.failed = true;
         self.queue(state);
     }
 
     fn onReset(ctx: ?*anyopaque, sid: u64, code: u64) void {
-        const self: *PumpContext = @ptrCast(@alignCast(ctx.?));
+        const self: *RequestPump = @ptrCast(@alignCast(ctx.?));
         self.h3.onQuicReset(sid, code);
         const state = self.getOrCreate(sid) orelse return;
         state.failed = true;
@@ -208,9 +209,13 @@ const PumpContext = struct {
 ///
 /// 端点与 TCP 监听共用端口号（RFC 9114 §3）。每条 QUIC 连接一个会话，
 /// 会话内多路复用请求流；流式响应逐块发送。
+///
+/// `stop` 为真时线程在至多一个 feedPumped 量子（200ms）内退出并关闭
+/// UDP 端点；在册的 QUIC 连接随端点一并废弃。
 pub fn serve(
     a: Allocator,
     io: std.Io,
+    stop: *std.atomic.Value(bool),
     options: protocol.Options,
     identity: TlsIdentity,
     udp_port: u16,
@@ -225,11 +230,10 @@ pub fn serve(
     var pump = quic_transport.Pump{};
     try pump.start(&endpoint, a);
     defer pump.stop();
-
-    while (true) {
+    while (!stop.load(.acquire)) {
         // 单条连接失败（握手超时、对端重置）后继续接待下一个客户端：
         // UDP 端点长期存在，握手只是其中一次尝试。
-        serveOneConnection(a, io, &endpoint, &pump, options, identity, connection_options) catch |err| {
+        serveOneConnection(a, io, &endpoint, &pump, stop, options, identity, connection_options) catch |err| {
             switch (err) {
                 error.HandshakeTimeout, error.HandshakeFailed => {
                     std.log.err("http3 握手失败：{s}", .{@errorName(err)});
@@ -258,6 +262,7 @@ fn serveOneConnection(
     io: std.Io,
     endpoint: *quic_transport.Endpoint,
     pump: *quic_transport.Pump,
+    stop: *std.atomic.Value(bool),
     options: protocol.Options,
     identity: TlsIdentity,
     connection_options: ConnectionOptions,
@@ -306,7 +311,7 @@ fn serveOneConnection(
     defer ready.deinit(a);
 
     var last_activity_ms: u64 = @intCast(clock.monotonicMillis(io));
-    var pump_ctx = PumpContext{
+    var pump_ctx = RequestPump{
         .io = io,
         .allocator = a,
         .max_body = options.max_body_bytes,
@@ -318,25 +323,46 @@ fn serveOneConnection(
 
     h3.cbs = .{
         .ctx = &pump_ctx,
-        .onHeaders = PumpContext.onHeaders,
-        .onData = PumpContext.onData,
-        .onMessageEnd = PumpContext.onMessageEnd,
-        .onH3Error = PumpContext.onH3Error,
-        .onStreamReset = PumpContext.onReset,
+        .onHeaders = RequestPump.onHeaders,
+        .onData = RequestPump.onData,
+        .onMessageEnd = RequestPump.onMessageEnd,
+        .onH3Error = RequestPump.onH3Error,
+        .onStreamReset = RequestPump.onReset,
     };
     quic.cbs = .{
         .ctx = &pump_ctx,
-        .onStreamData = PumpContext.onStream,
-        .onStreamReset = PumpContext.onReset,
+        .onStreamData = RequestPump.onStream,
+        .onStreamReset = RequestPump.onReset,
     };
 
-    // 握手完成前先接住客户端数据：请求可能与 Finished 同批次到达。
-    try quic_hs.serve(.{
+    // 等客户端 Initial：自行引导，100ms 一次轮询之间检查停止标志，
+    // 无客户端时 stop 在 100ms 内生效。不能反复调 quic_hs.serve 切片：
+    // 每次 serve 开头会把端点路由清空（conn.state 恒为 initial），boot
+    // 消费 Initial 之后的客户端 Handshake 包会在下一片被当垃圾丢弃。
+    var booted = false;
+    while (!stop.load(.acquire) and !booted) {
+        const d = (try pump.next(100)) orelse continue;
+        defer pump.allocator.free(d.data);
+        const parsed = quic_packet.parseLongHeader(d.data) catch continue;
+        if (parsed.header.type != .initial) continue;
+        quic.acceptInitial(parsed.header.dcid) catch |err| return err;
+        _ = endpoint.receiveFrom(d.data, d.from, @intCast(clock.monotonicMillis(io))) catch continue;
+        booted = true;
+    }
+    if (stop.load(.acquire)) return;
+
+    // boot 之后的握手收尾交给一次完整的 serve：客户端已在交互，无停止
+    // 检查点，握手进行中的连接上 stop 最迟 10s 生效。
+    quic_hs.serve(.{
         .ep = endpoint,
         .pump = pump,
         .hs = &handshake,
         .deadlineMs = 10_000,
-    });
+    }) catch |err| switch (err) {
+        // 客户端在握手中途安静：放弃这条连接，外层循环接待下一个。
+        error.HandshakeTimeout => return,
+        else => return err,
+    };
 
     const start_ms: u64 = @intCast(clock.monotonicMillis(io));
     try h3.sendControl(quic, start_ms);
@@ -344,6 +370,9 @@ fn serveOneConnection(
     _ = try endpoint.flush(null);
 
     while (true) {
+        // 服务端停止：立即放弃这条连接，让外层循环退出并关闭端点。
+        if (stop.load(.acquire)) return;
+
         const now_ms: u64 = @intCast(clock.monotonicMillis(io));
 
         // 没有活跃流且长时间空闲时结束这条连接，让端点接待下一个客户端。
@@ -536,9 +565,12 @@ fn dispatchRequest(
         },
         .stream => |stream| {
             // 流式响应：先发头（不带 content-length），再逐块发 DATA。
+            // 流的所有权移交给 state；置空避免 defer response.deinit
+            // 与 state.deinit 对同一 ByteStream 二次释放。
             try h3.sendStreamBytes(quic, state.sid, head, false, now_ms);
             state.headers_sent = true;
             state.response_stream = stream;
+            response.body = .empty;
             return .streaming;
         },
     }
@@ -629,6 +661,8 @@ fn drainStreams(
                 state.response_chunk_offset = 0;
                 continue;
             }
+            // 非 SendBlocked 失败：块尚无归属，先释放再传播。
+            requests.allocator.free(owned);
             return err;
         };
     }
