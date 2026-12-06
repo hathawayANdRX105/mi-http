@@ -281,6 +281,19 @@ pub const Metrics = struct {
     }
 };
 
+/// HTTP/3 配置。
+///
+/// 给出证书与私钥即启用 h3：QUIC 总是带 TLS 1.3，因此没有明文 h3。
+/// UDP 端口默认与 TCP 监听端口相同（RFC 9114 §3）。
+pub const Http3Options = struct {
+    /// 证书链 PEM 文本。
+    cert_pem: []const u8,
+    /// 私钥 PEM 文本。
+    key_pem: []const u8,
+    /// UDP 端口；0 表示与 TCP 监听端口相同。
+    udp_port: u16 = 0,
+};
+
 pub const Options = struct {
     /// 要绑定的 `host:port`。
     listen: []const u8,
@@ -323,6 +336,8 @@ pub const Options = struct {
     ///
     /// 指针由调用方持有，必须比 Server 活得久，直到 deinit 完成。
     metrics: ?*Metrics = null,
+    /// 可选的 HTTP/3；为空时只提供 HTTP/1.1 与 h2c。
+    http3: ?Http3Options = null,
     handler: Handler,
 };
 

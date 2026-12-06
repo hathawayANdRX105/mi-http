@@ -1,12 +1,13 @@
 # mi-http
 
-与业务无关的 HTTP/1.1 + h2c 服务库。
+与业务无关的 HTTP/1.1 + h2c + HTTP/3 服务库。
 
 - 对外模块：`http_serve`、`http_router`
 - 包名：`mi_http`
 - 最低 Zig：0.17.1
-- 依赖：std 与锁定版本的 httpx（仅 HTTP/2 协议引擎；服务端桥接
-  `src/h2_server.zig` 改编自 httpx 并本地维护，见 NOTICE.md）
+- 依赖：std 与锁定版本的 httpx（HTTP/2 与 HTTP/3 协议引擎；服务端桥接
+  `src/h2_server.zig`、`src/h3_server.zig` 改编自 httpx 并本地维护，
+  见 NOTICE.md）
 
 `http_serve` 负责监听、协议嗅探、请求解码、响应写入与连接生命周期；
 `http_router` 是独立的通用路径路由器。两者都不包含认证、数据库或业务词汇。
@@ -15,12 +16,22 @@
 
 - HTTP/1.1：keep-alive、请求体上限、流式响应
 - HTTP/2：h2c prior knowledge、多路复用、流式响应（SSE 等）
+- HTTP/3：h3c（QUIC + TLS 1.3）、多路复用、流式响应（SSE 等）
 - 固定 worker 池（默认 CPU 数、上限 16）服务连接；已接受连接进入有界
   等待队列（默认 64），超过 `workers + queue_capacity` 的连接立即收到
   503 并关闭，线程数与在册连接数都有硬上限
 - 中间件用数组管线：`Pipeline{ .stages = &.{ Stage.from(A, &a), Stage.from(B, &b) }, .terminal = handler }`
   按数组顺序执行，前级可改请求或短路；一次 for 循环、无每请求分配、无洋葱递归
 - `http_router`：段树 segment trie 匹配。静态段先于 `:param`，`:param` 先于 `*catch-all`。支持回溯、参数提取、注册期冲突检查与 `Allow` 方法集合。
+
+### HTTP/3 已知限制
+
+- 需要调用方提供证书与私钥：QUIC 强制 TLS 1.3，无明文模式。
+- **与 ngtcp2 客户端（curl `--http3-only`）尚不能互通**：TLS 握手能完成，
+  但服务端收不到对端的请求数据。该问题在 httpx 自身的 HTTP/3 服务端上
+  同样复现，属于 httpx QUIC 栈的上游缺陷，不是本库的桥接问题。与 httpx
+  自带的 HTTP/3 客户端互操作正常。
+
 
 ## 构建
 
