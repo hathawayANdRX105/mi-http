@@ -6,7 +6,7 @@
 - 包名：`mi_http`
 - 最低 Zig：0.17.1
 - 依赖：std 与锁定版本的 httpx（HTTP/2 与 HTTP/3 协议引擎；服务端桥接
-  `src/h2_server.zig`、`src/h3_server.zig` 改编自 httpx 并本地维护，
+  `src/http2_session.zig`、`src/http3.zig` 改编自 httpx 并本地维护，
   见 NOTICE.md）
 
 `http_serve` 负责监听、协议嗅探、请求解码、响应写入与连接生命周期；

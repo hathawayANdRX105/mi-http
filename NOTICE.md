@@ -2,8 +2,9 @@
 
 ## httpx.zig
 
-`src/h2_server.zig` 改编自 httpx.zig 的
-`src/protocols/http2/transport.zig` 服务端部分：
+`src/http2_session.zig` 改编自 httpx.zig 的
+`src/protocols/http2/transport.zig` 服务端部分；`src/http3.zig` 改编自
+httpx.zig `src/server/httpServer.zig` 的 HTTP/3 服务端部分：
 
 - 版权：Copyright (c) 2026 Muhammad Fiaz
 - 许可：MIT
