@@ -20,8 +20,16 @@ pub const Request = struct {
     query: []const u8 = "",
     headers: []const Header = &.{},
     body: []const u8 = "",
-    /// 对端 socket 地址文本（`ip:port`）；不可用时为空。
+    /// 请求目标的 scheme，用于隔离共享缓存键。
+    scheme: []const u8 = "http",
+    /// 对端 IP 文本，传输层无法提供时为空。
     peer: []const u8 = "",
+    /// 请求开始与响应完成的单调时钟纳秒数。
+    received_at_ns: u64 = 0,
+    finished_at_ns: u64 = 0,
+    /// 请求开始与响应完成的真实时钟纳秒数。
+    received_at_wall_ns: i128 = 0,
+    finished_at_wall_ns: i128 = 0,
 
     pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
         for (self.headers) |entry| {
@@ -95,9 +103,28 @@ pub const Response = struct {
     body: Body = .empty,
     /// 默认发送 `cache-control: no-store`。调用方可按响应语义放宽此限制。
     no_store: bool = true,
+    /// 由共享缓存提供该响应时置位。
+    cache_hit: bool = false,
+    /// 非空时表示 body、content type 与 headers 都由该 allocator 持有。
+    owned_by: ?Allocator = null,
 
     pub fn deinit(self: *Response) void {
-        self.body.deinit();
+        if (self.owned_by) |allocator| {
+            for (self.headers) |header| {
+                allocator.free(header.name);
+                allocator.free(header.value);
+            }
+            allocator.free(self.headers);
+            if (self.content_type) |content_type| allocator.free(content_type);
+            switch (self.body) {
+                .bytes => |bytes| allocator.free(bytes),
+                .stream => |stream| stream.deinit(),
+                .empty => {},
+            }
+        } else {
+            self.body.deinit();
+        }
+        self.* = .{};
     }
 };
 
@@ -126,28 +153,25 @@ pub const Handler = struct {
     }
 };
 
-/// 管线一级中间件的返回值。
-///
-/// 与洋葱模型不同：中间件不接收 `next`，也不能在调用后修改响应。
-/// 它只能把（可能修改过的）请求交给下一级，或直接短路应答。
+/// 一个 stage 在请求管线中的明确结果。
 pub const StageResult = union(enum) {
-    /// 继续：把可能已修改的请求交给下一级。
     next: Request,
-    /// 短路：直接用该响应应答，后续 Stage 与终端 Handler 都不执行。
     respond: Response,
 };
 
-/// 管线中的一级中间件：context + 处理函数。
-///
-/// 处理函数形如 `fn handle(self: *T, allocator: Allocator, request: Request)
-/// anyerror!StageResult`，用 [`Stage.from`] 包装成类型擦除的 Stage。
+/// stage 的开始回调与完成观察回调。
 pub const Stage = struct {
     context: *anyopaque,
-    run_fn: *const fn (context: *anyopaque, allocator: Allocator, request: Request) anyerror!StageResult,
+    run_fn: *const fn (*anyopaque, Allocator, Request) anyerror!StageResult,
+    finish_fn: *const fn (*anyopaque, Allocator, Request, *Response, bool) void,
 
-    /// 从具体中间件实例取 Stage，实例必须比 Stage 活得久。
+    /// 中间件实例必须比使用它的 server 活得久。
     pub fn from(comptime T: type, instance: *T) Stage {
-        return .{ .context = instance, .run_fn = StageImpl(T).run };
+        return .{
+            .context = instance,
+            .run_fn = StageImpl(T).run,
+            .finish_fn = StageImpl(T).finish,
+        };
     }
 };
 
@@ -157,37 +181,82 @@ fn StageImpl(comptime T: type) type {
             const self: *T = @ptrCast(@alignCast(context));
             return self.handle(allocator, request);
         }
+
+        fn finish(context: *anyopaque, allocator: Allocator, request: Request, response: *Response, terminal_ran: bool) void {
+            const self: *T = @ptrCast(@alignCast(context));
+            if (@hasDecl(T, "finish")) self.finish(allocator, request, response, terminal_ran);
+        }
     };
 }
 
-/// 线性管线：按数组顺序执行 Stage，全部通过后调用终端 Handler。
-///
-/// 没有洋葱式递归、没有每请求分配：一次 for 循环加每级一次直接调用。
-/// 数组顺序即执行顺序，前级短路后后续 Stage 与终端都不运行。
+/// 按数组下标逐个运行 stage，再调用终端 handler。
 pub const Pipeline = struct {
     stages: []const Stage,
     terminal: Handler,
+    io: ?std.Io = null,
 
-    /// 执行管线并返回终端或短路响应。
     pub fn handle(self: *Pipeline, allocator: Allocator, request: Request) anyerror!Response {
         var current = request;
+        if (self.io) |io| {
+            if (current.received_at_ns == 0) {
+                current.received_at_ns = monotonicNowNs(io);
+                current.received_at_wall_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+            }
+        }
+        var entered: usize = 0;
+        var short_circuited = false;
+        var response: Response = undefined;
+        var execution_error: ?anyerror = null;
 
-        for (self.stages) |stage| {
-            switch (try stage.run_fn(stage.context, allocator, current)) {
+        for (self.stages, 0..) |stage, index| {
+            entered = index + 1;
+            const result = stage.run_fn(stage.context, allocator, current) catch |err| {
+                execution_error = err;
+                short_circuited = true;
+                response = .{ .status = 500 };
+                break;
+            };
+
+            switch (result) {
                 .next => |next_request| current = next_request,
-                .respond => |response| return response,
+                .respond => |short_response| {
+                    response = short_response;
+                    short_circuited = true;
+                    break;
+                },
             }
         }
 
-        return self.terminal.handle(allocator, current);
+        const terminal_ran = !short_circuited;
+        if (terminal_ran) {
+            response = self.terminal.handle(allocator, current) catch |err| blk: {
+                execution_error = err;
+                break :blk .{ .status = 500 };
+            };
+        }
+
+        if (self.io) |io| {
+            current.finished_at_ns = monotonicNowNs(io);
+            current.finished_at_wall_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+        }
+        for (self.stages[0..entered]) |stage| {
+            stage.finish_fn(stage.context, allocator, current, &response, terminal_ran);
+        }
+
+        if (execution_error) |err| return err;
+        return response;
     }
 
-    /// 取一个指向本管线的 [`Handler`]；调用方必须让本 `Pipeline`
-    /// 值保持存活。
+    /// 创建借用此管线的 handler。
     pub fn handler(self: *Pipeline) Handler {
         return Handler.from(Pipeline, self);
     }
 };
+
+fn monotonicNowNs(io: std.Io) u64 {
+    const timestamp = std.Io.Timestamp.now(io, .awake);
+    return @intCast(@max(timestamp.nanoseconds, 0));
+}
 
 /// 活跃流式响应的进程级预算。
 ///
@@ -339,8 +408,21 @@ pub const Options = struct {
     /// 可选的 HTTP/3；为空时只提供 HTTP/1.1 与 h2c。
     http3: ?Http3Options = null,
     handler: Handler,
-};
+    /// 按数组顺序执行的中间件，实例必须比 server 活得久。
+    middlewares: []const Stage = &.{},
+    /// server 提供的 I/O 上下文，用于读取单调时钟与真实时钟。
+    io: ?std.Io = null,
 
+    /// 通过中间件数组分派一次请求。
+    pub fn handle(self: *const Options, allocator: Allocator, request: Request) anyerror!Response {
+        var pipeline = Pipeline{
+            .stages = self.middlewares,
+            .terminal = self.handler,
+            .io = self.io,
+        };
+        return pipeline.handle(allocator, request);
+    }
+};
 const PipelineTestStage = struct {
     order: *std.ArrayListUnmanaged(u8),
     tag: u8,
@@ -358,6 +440,7 @@ const PipelineTestStage = struct {
         next_request.query = try std.fmt.allocPrint(allocator, "stage={c}", .{self.tag});
         return .{ .next = next_request };
     }
+    pub fn finish(_: *PipelineTestStage, _: Allocator, _: Request, _: *Response, _: bool) void {}
 };
 
 const PipelineTestCore = struct {
@@ -409,6 +492,43 @@ test "Pipeline：按数组顺序执行，短路时停止" {
     const denied = try denied_pipeline.handle(arena_allocator, .{ .method = "GET", .path = "/x" });
     try std.testing.expectEqual(@as(u16, 401), denied.status);
     try std.testing.expectEqualStrings("d", order.items);
+}
+test "Pipeline：完成回调按顺序观察短路响应" {
+    const Observer = struct {
+        order: *std.ArrayListUnmanaged(u8),
+        marker: u8,
+        deny: bool = false,
+
+        fn handle(self: *@This(), _: Allocator, request: Request) anyerror!StageResult {
+            if (self.deny) return .{ .respond = .{ .status = 429 } };
+            return .{ .next = request };
+        }
+
+        pub fn finish(self: *@This(), _: Allocator, _: Request, _: *Response, _: bool) void {
+            self.order.append(std.testing.allocator, self.marker) catch unreachable;
+        }
+    };
+
+    var order: std.ArrayListUnmanaged(u8) = .empty;
+    defer order.deinit(std.testing.allocator);
+    var first = Observer{ .order = &order, .marker = 'a' };
+    var second = Observer{ .order = &order, .marker = 'b' };
+    var terminal = PipelineTestCore{};
+    var pipeline = Pipeline{
+        .stages = &.{ Stage.from(Observer, &first), Stage.from(Observer, &second) },
+        .terminal = Handler.from(PipelineTestCore, &terminal),
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try pipeline.handle(arena.allocator(), .{ .method = "GET", .path = "/ordered" });
+    try std.testing.expectEqualStrings("ab", order.items);
+
+    order.clearRetainingCapacity();
+    second.deny = true;
+    const denied = try pipeline.handle(arena.allocator(), .{ .method = "GET", .path = "/denied" });
+    try std.testing.expectEqual(@as(u16, 429), denied.status);
+    try std.testing.expectEqualStrings("ab", order.items);
 }
 
 test "StreamBudget：占用、超限与释放" {

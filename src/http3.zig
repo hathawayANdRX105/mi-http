@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const httpx = @import("httpx");
-const protocol = @import("protocol.zig");
+const protocol = @import("protocol");
 
 const Allocator = std.mem.Allocator;
 const quic_conn = httpx.protocols.quic.connection;
@@ -51,6 +51,8 @@ pub const ConnectionOptions = struct {
 /// 每条请求流的状态。
 const RequestState = struct {
     sid: u64,
+    peer_text: [64]u8 = @splat(0),
+    peer_len: usize = 0,
     allocator: Allocator,
     /// 该流的 QPACK 发送状态；同一流的 DATA 帧必须用同一个实例编码。
     request_stream: h3_conn.RequestStream,
@@ -94,6 +96,7 @@ const RequestPump = struct {
     requests: *std.AutoHashMap(u64, *RequestState),
     ready: *std.ArrayList(u64),
     last_activity_ms: *u64,
+    peer: ?std.Io.net.IpAddress = null,
     err: ?anyerror = null,
 
     fn getOrCreate(self: *RequestPump, sid: u64) ?*RequestState {
@@ -108,6 +111,9 @@ const RequestPump = struct {
             .allocator = self.allocator,
             .request_stream = self.h3.createRequestStream(sid),
         };
+        if (self.peer) |peer_address| {
+            state.peer_len = formatPeerIp(&state.peer_text, peer_address);
+        }
         self.requests.put(sid, state) catch {
             self.allocator.destroy(state);
             self.err = error.OutOfMemory;
@@ -204,6 +210,23 @@ const RequestPump = struct {
         self.queue(state);
     }
 };
+
+fn formatPeerIp(buffer: *[64]u8, address: std.Io.net.IpAddress) usize {
+    var writer: std.Io.Writer = .fixed(buffer);
+    switch (address) {
+        .ip4 => |ip4| {
+            for (ip4.bytes, 0..) |octet, index| {
+                if (index != 0) writer.writeAll(".") catch unreachable;
+                writer.print("{d}", .{octet}) catch unreachable;
+            }
+        },
+        .ip6 => |ip6| {
+            const value = std.Io.net.Ip6Address.Unresolved{ .bytes = ip6.bytes, .interface_name = null };
+            writer.print("{f}", .{value}) catch unreachable;
+        },
+    }
+    return writer.buffered().len;
+}
 
 /// 在 UDP 端点上服务 HTTP/3 请求，直到端点关闭。
 ///
@@ -319,6 +342,7 @@ fn serveOneConnection(
         .requests = &requests,
         .ready = &ready,
         .last_activity_ms = &last_activity_ms,
+        .peer = endpoint.peer,
     };
 
     h3.cbs = .{
@@ -347,6 +371,7 @@ fn serveOneConnection(
         if (parsed.header.type != .initial) continue;
         quic.acceptInitial(parsed.header.dcid) catch |err| return err;
         _ = endpoint.receiveFrom(d.data, d.from, @intCast(clock.monotonicMillis(io))) catch continue;
+        pump_ctx.peer = endpoint.peer;
         booted = true;
     }
     if (stop.load(.acquire)) return;
@@ -504,14 +529,15 @@ fn dispatchRequest(
         .query = query,
         .headers = headers[0..header_count],
         .body = state.body.items,
-        .peer = "",
+        .scheme = "https",
+        .peer = state.peer_text[0..state.peer_len],
     };
 
     if (options.metrics) |metrics| {
         _ = metrics.requests_total.fetchAdd(1, .monotonic);
     }
 
-    var response = try options.handler.handle(arena_allocator, request);
+    var response = try options.handle(arena_allocator, request);
     defer response.deinit();
 
     var response_headers = std.ArrayList(h3_qpack.FieldLine).empty;
@@ -536,6 +562,9 @@ fn dispatchRequest(
     }
     if (response.content_type) |content_type| {
         try response_headers.append(arena_allocator, .{ .name = "content-type", .value = content_type });
+    }
+    if (response.no_store) {
+        try response_headers.append(arena_allocator, .{ .name = "cache-control", .value = "no-store" });
     }
 
     const head = try state.request_stream.buildResponseHeaders(response.status, response_headers.items);
