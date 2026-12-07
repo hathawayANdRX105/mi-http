@@ -103,28 +103,16 @@ pub const Response = struct {
     body: Body = .empty,
     /// 默认发送 `cache-control: no-store`。调用方可按响应语义放宽此限制。
     no_store: bool = true,
-    /// 由共享缓存提供该响应时置位。
-    cache_hit: bool = false,
-    /// 非空时表示 body、content type 与 headers 都由该 allocator 持有。
-    owned_by: ?Allocator = null,
 
     pub fn deinit(self: *Response) void {
-        if (self.owned_by) |allocator| {
-            for (self.headers) |header| {
-                allocator.free(header.name);
-                allocator.free(header.value);
-            }
-            allocator.free(self.headers);
-            if (self.content_type) |content_type| allocator.free(content_type);
-            switch (self.body) {
-                .bytes => |bytes| allocator.free(bytes),
-                .stream => |stream| stream.deinit(),
-                .empty => {},
-            }
-        } else {
-            self.body.deinit();
-        }
+        self.body.deinit();
         self.* = .{};
+    }
+
+    /// 返回传输层应追加的默认缓存控制头。
+    pub fn cacheControl(self: Response) ?Header {
+        if (!self.no_store) return null;
+        return .{ .name = "cache-control", .value = "no-store" };
     }
 };
 
@@ -163,10 +151,18 @@ pub const StageResult = union(enum) {
 pub const Stage = struct {
     context: *anyopaque,
     run_fn: *const fn (*anyopaque, Allocator, Request) anyerror!StageResult,
-    finish_fn: *const fn (*anyopaque, Allocator, Request, *Response, bool) void,
+    finish_fn: ?*const fn (*anyopaque, Allocator, Request, *Response, bool) void = null,
 
-    /// 中间件实例必须比使用它的 server 活得久。
+    /// 创建只有请求处理回调的 stage；实例必须比 server 活得久。
     pub fn from(comptime T: type, instance: *T) Stage {
+        return .{
+            .context = instance,
+            .run_fn = StageImpl(T).run,
+        };
+    }
+
+    /// 创建同时观察最终响应的 stage；`T.finish` 必须是公开方法。
+    pub fn withFinish(comptime T: type, instance: *T) Stage {
         return .{
             .context = instance,
             .run_fn = StageImpl(T).run,
@@ -184,7 +180,7 @@ fn StageImpl(comptime T: type) type {
 
         fn finish(context: *anyopaque, allocator: Allocator, request: Request, response: *Response, terminal_ran: bool) void {
             const self: *T = @ptrCast(@alignCast(context));
-            if (@hasDecl(T, "finish")) self.finish(allocator, request, response, terminal_ran);
+            self.finish(allocator, request, response, terminal_ran);
         }
     };
 }
@@ -240,7 +236,7 @@ pub const Pipeline = struct {
             current.finished_at_wall_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
         }
         for (self.stages[0..entered]) |stage| {
-            stage.finish_fn(stage.context, allocator, current, &response, terminal_ran);
+            if (stage.finish_fn) |finish| finish(stage.context, allocator, current, &response, terminal_ran);
         }
 
         if (execution_error) |err| return err;
@@ -257,6 +253,23 @@ fn monotonicNowNs(io: std.Io) u64 {
     const timestamp = std.Io.Timestamp.now(io, .awake);
     return @intCast(@max(timestamp.nanoseconds, 0));
 }
+
+/// 只携带请求分派所需状态的窄接口。
+pub const RequestDispatcher = struct {
+    handler: Handler,
+    middlewares: []const Stage = &.{},
+    io: ?std.Io = null,
+
+    /// 执行 stage 数组并返回终端或短路响应。
+    pub fn handle(self: RequestDispatcher, allocator: Allocator, request: Request) anyerror!Response {
+        var pipeline = Pipeline{
+            .stages = self.middlewares,
+            .terminal = self.handler,
+            .io = self.io,
+        };
+        return pipeline.handle(allocator, request);
+    }
+};
 
 /// 活跃流式响应的进程级预算。
 ///
@@ -413,14 +426,18 @@ pub const Options = struct {
     /// server 提供的 I/O 上下文，用于读取单调时钟与真实时钟。
     io: ?std.Io = null,
 
-    /// 通过中间件数组分派一次请求。
-    pub fn handle(self: *const Options, allocator: Allocator, request: Request) anyerror!Response {
-        var pipeline = Pipeline{
-            .stages = self.middlewares,
-            .terminal = self.handler,
+    /// 取只含请求分派状态的窄视图。
+    pub fn dispatcher(self: *const Options) RequestDispatcher {
+        return .{
+            .handler = self.handler,
+            .middlewares = self.middlewares,
             .io = self.io,
         };
-        return pipeline.handle(allocator, request);
+    }
+
+    /// 通过中间件数组分派一次请求。
+    pub fn handle(self: *const Options, allocator: Allocator, request: Request) anyerror!Response {
+        return self.dispatcher().handle(allocator, request);
     }
 };
 const PipelineTestStage = struct {
@@ -515,7 +532,7 @@ test "Pipeline：完成回调按顺序观察短路响应" {
     var second = Observer{ .order = &order, .marker = 'b' };
     var terminal = PipelineTestCore{};
     var pipeline = Pipeline{
-        .stages = &.{ Stage.from(Observer, &first), Stage.from(Observer, &second) },
+        .stages = &.{ Stage.withFinish(Observer, &first), Stage.withFinish(Observer, &second) },
         .terminal = Handler.from(PipelineTestCore, &terminal),
     };
 

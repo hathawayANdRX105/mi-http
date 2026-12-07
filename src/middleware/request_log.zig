@@ -42,6 +42,10 @@ pub const RequestLogger = struct {
     pub fn init(sink: ?Sink) RequestLogger {
         return .{ .sink = sink };
     }
+    /// 需要记录响应时使用的 stage。
+    pub fn stage(self: *RequestLogger) protocol.Stage {
+        return .withFinish(RequestLogger, self);
+    }
 
     /// 继续交给数组中的下一级。
     pub fn handle(_: *RequestLogger, _: Allocator, request: protocol.Request) anyerror!protocol.StageResult {

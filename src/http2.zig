@@ -35,7 +35,7 @@ pub const StreamIo = struct {
 };
 
 pub const ServerOptions = struct {
-    request_options: protocol.Options,
+    dispatcher: protocol.RequestDispatcher,
     max_body_size: usize = max_body_size,
 };
 
@@ -315,7 +315,7 @@ fn dispatchReady(state: *ConnectionState) !void {
                 .body = st.body.items,
                 .peer = state.peer,
             };
-            resp = state.options.request_options.handle(st.arena.allocator(), request) catch .{ .status = 500 };
+            resp = state.options.dispatcher.handle(st.arena.allocator(), request) catch .{ .status = 500 };
         }
         defer resp.deinit();
 
@@ -351,8 +351,8 @@ fn dispatchReady(state: *ConnectionState) !void {
             try fields.append(state.allocator, .{ .name = "content-type", .value = content_type });
         }
         for (resp.headers) |h| try appendResponseHeader(state, &fields, h);
-        if (resp.no_store) {
-            try fields.append(state.allocator, .{ .name = "cache-control", .value = "no-store" });
+        if (resp.cacheControl()) |header| {
+            try fields.append(state.allocator, .{ .name = header.name, .value = header.value });
         }
         if (!send_body) {
             try state.session.sendHeaders(sid, fields.items, true);
@@ -527,7 +527,7 @@ pub fn serve(
         .readFn = SocketIo.read,
         .writeAllFn = SocketIo.writeAll,
     }, .{
-        .request_options = options,
+        .dispatcher = options.dispatcher(),
         .max_body_size = options.max_body_bytes,
     }, peer, "");
 }

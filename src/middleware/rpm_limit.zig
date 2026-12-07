@@ -36,12 +36,16 @@ pub const RateLimit = struct {
     mutex: std.Io.Mutex = .init,
     clients: []Client,
 
-    /// 分配固定 client 表；server 停止后调用 `deinit`。
+    /// 分配固定 client 表；server 停止后调用 `deinit`。`io` 必须与 server 使用同一个 `std.Io`。
     pub fn init(allocator: Allocator, io: std.Io, config: Config) !RateLimit {
         if (config.requests_per_minute == 0 or config.max_clients == 0) return error.InvalidConfig;
         const clients = try allocator.alloc(Client, config.max_clients);
         @memset(clients, .{});
         return .{ .allocator = allocator, .io = io, .config = config, .clients = clients };
+    }
+    /// 只参与请求准入的 stage。
+    pub fn stage(self: *RateLimit) protocol.Stage {
+        return .from(RateLimit, self);
     }
 
     /// 释放固定 client 表。
@@ -74,12 +78,8 @@ pub const RateLimit = struct {
         return .{ .respond = .{
             .status = 429,
             .headers = response_headers,
-            .owned_by = allocator,
         } };
     }
-
-    /// 本中间件不修改已完成响应。
-    pub fn finish(_: *RateLimit, _: Allocator, _: protocol.Request, _: *protocol.Response, _: bool) void {}
 
     fn findClient(self: *RateLimit, peer: []const u8, now_ns: u64) ?*Client {
         var free_slot: ?*Client = null;
@@ -136,12 +136,13 @@ test "RPM 桶按 peer 隔离并在超额时返回 Retry-After" {
     });
     defer limiter.deinit();
 
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
     const request = protocol.Request{ .method = "GET", .path = "/", .peer = "192.0.2.1", .received_at_ns = 1 };
     const first = try limiter.handle(allocator, request);
     const second = try limiter.handle(allocator, request);
-    var denied = try limiter.handle(allocator, request);
-    defer denied.respond.deinit();
+    const denied = try limiter.handle(allocator, request);
 
     try std.testing.expect(first == .next);
     try std.testing.expect(second == .next);

@@ -563,8 +563,8 @@ fn dispatchRequest(
     if (response.content_type) |content_type| {
         try response_headers.append(arena_allocator, .{ .name = "content-type", .value = content_type });
     }
-    if (response.no_store) {
-        try response_headers.append(arena_allocator, .{ .name = "cache-control", .value = "no-store" });
+    if (response.cacheControl()) |header| {
+        try response_headers.append(arena_allocator, .{ .name = header.name, .value = header.value });
     }
 
     const head = try state.request_stream.buildResponseHeaders(response.status, response_headers.items);

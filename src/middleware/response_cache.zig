@@ -45,7 +45,7 @@ pub const ResponseCache = struct {
     entries: []?Entry,
     used_bytes: usize = 0,
 
-    /// 分配固定缓存索引；server 停止后调用 `deinit`。
+    /// 分配固定缓存索引；server 停止后调用 `deinit`。`io` 必须与 server 使用同一个 `std.Io`。
     pub fn init(allocator: Allocator, io: std.Io, config: Config) !ResponseCache {
         if (config.max_entries == 0 or config.max_bytes == 0 or config.max_entry_bytes == 0) {
             return error.InvalidConfig;
@@ -54,6 +54,10 @@ pub const ResponseCache = struct {
         const entries = try allocator.alloc(?Entry, config.max_entries);
         @memset(entries, null);
         return .{ .allocator = allocator, .io = io, .config = config, .entries = entries };
+    }
+    /// 需要观察并保存缓存响应的 stage。
+    pub fn stage(self: *ResponseCache) protocol.Stage {
+        return .withFinish(ResponseCache, self);
     }
 
     /// 释放缓存条目与固定槽表。
@@ -92,7 +96,7 @@ pub const ResponseCache = struct {
 
     /// 终端响应完成后，只有 HTTP 元数据声明 fresh 才保留。
     pub fn finish(self: *ResponseCache, _: Allocator, request: protocol.Request, response: *protocol.Response, terminal_ran: bool) void {
-        if (!terminal_ran or response.cache_hit or !cacheableRequest(request)) return;
+        if (!terminal_ran or !cacheableRequest(request)) return;
         if (response.status != 200 or response.no_store) return;
 
         const body = switch (response.body) {
@@ -437,8 +441,6 @@ fn cloneResponse(allocator: Allocator, entry: Entry, age_ns: u64) !protocol.Resp
         .headers = headers,
         .body = if (body.len == 0) .empty else .{ .bytes = body },
         .no_store = false,
-        .cache_hit = true,
-        .owned_by = allocator,
     };
 }
 

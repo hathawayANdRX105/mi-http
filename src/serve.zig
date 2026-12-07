@@ -1008,8 +1008,8 @@ fn headerList(a: Allocator, response: Response) ![]const std.http.Header {
     for (response.headers) |header| {
         try out.append(a, .{ .name = header.name, .value = header.value });
     }
-    if (response.no_store) {
-        try out.append(a, .{ .name = "cache-control", .value = "no-store" });
+    if (response.cacheControl()) |header| {
+        try out.append(a, .{ .name = header.name, .value = header.value });
     }
     return out.items;
 }
@@ -1463,7 +1463,7 @@ test "HTTP1 中间件：缓存命中最短路径跳过终端 handler" {
     });
     defer cache.deinit();
 
-    const stages = [_]Stage{Stage.from(ResponseCache, &cache)};
+    const stages = [_]Stage{cache.stage()};
     const options = Options{
         .listen = "",
         .handler = Handler.from(Terminal, &terminal),
