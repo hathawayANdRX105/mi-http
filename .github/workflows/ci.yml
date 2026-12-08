@@ -40,6 +40,9 @@ jobs:
       - name: Unit tests
         run: zig build test -Doptimize=${{ matrix.optimize }}
 
+      - name: Build example
+        run: zig build example -Doptimize=${{ matrix.optimize }}
+
   fmt:
     name: zig fmt
     runs-on: ubuntu-latest
@@ -49,4 +52,4 @@ jobs:
         with:
           version: 0.17.1
       - name: Check formatting
-        run: zig fmt --check src build.zig
+        run: zig fmt --check src example build.zig

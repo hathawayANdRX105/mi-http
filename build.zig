@@ -41,6 +41,22 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // 示例只依赖对外 http_serve 模块，验证外部项目能这样使用本库。
+    const example_exe = b.addExecutable(.{
+        .name = "middleware-example",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("example/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "http_serve", .module = http_serve }},
+        }),
+    });
+    const example_step = b.step("example", "Build the middleware example");
+    example_step.dependOn(&example_exe.step);
+    const run_example = b.addRunArtifact(example_exe);
+    const run_example_step = b.step("run-example", "Run the middleware example");
+    run_example_step.dependOn(&run_example.step);
+
     var test_step = b.step("test", "Run HTTP transport and router tests");
     const tests = b.addTest(.{ .root_module = http_serve });
     test_step.dependOn(&b.addRunArtifact(tests).step);
