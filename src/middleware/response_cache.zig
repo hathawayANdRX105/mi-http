@@ -69,9 +69,10 @@ pub const ResponseCache = struct {
     }
 
     /// fresh 命中时返回缓存响应，否则交给下一级。
-    pub fn handle(self: *ResponseCache, allocator: Allocator, request: protocol.Request) anyerror!protocol.StageResult {
-        if (!cacheableRequest(request)) return .{ .next = request };
-        const key = cacheKey(request) orelse return .{ .next = request };
+    pub fn handle(self: *ResponseCache, allocator: Allocator, request_context: *const protocol.Context) anyerror!protocol.StageResult {
+        const request = request_context.request.*;
+        if (!cacheableRequest(request)) return .next;
+        const key = cacheKey(request) orelse return .next;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -85,17 +86,19 @@ pub const ResponseCache = struct {
             const current_age_ns = resident_ns +| initial_age_ns;
             if (current_age_ns >= entry.ttl_ns) {
                 self.removeEntry(slot);
-                return .{ .next = request };
+                return .next;
             }
 
             return .{ .respond = try cloneResponse(allocator, entry.*, current_age_ns) };
         }
 
-        return .{ .next = request };
+        return .next;
     }
 
     /// 终端响应完成后，只有 HTTP 元数据声明 fresh 才保留。
-    pub fn finish(self: *ResponseCache, _: Allocator, request: protocol.Request, response: *protocol.Response, terminal_ran: bool) void {
+    pub fn finish(self: *ResponseCache, _: Allocator, request_context: *const protocol.Context, terminal_ran: bool) void {
+        const request = request_context.request.*;
+        const response = request_context.response orelse return;
         if (!terminal_ran or !cacheableRequest(request)) return;
         if (response.status != 200 or response.no_store) return;
 
@@ -464,7 +467,8 @@ test "缓存重用显式公开响应并区分 host 与 query" {
         .finished_at_ns = 1_000_000_000,
         .finished_at_wall_ns = 1_700_000_000 * std.time.ns_per_s,
     };
-    try std.testing.expect((try cache.handle(arena.allocator(), request)) == .next);
+    var request_context = protocol.Context{ .request = &request };
+    try std.testing.expect((try cache.handle(arena.allocator(), &request_context)) == .next);
 
     var response = protocol.Response{
         .status = 200,
@@ -476,11 +480,13 @@ test "缓存重用显式公开响应并区分 host 与 query" {
         .body = .{ .bytes = "item" },
         .no_store = false,
     };
-    cache.finish(arena.allocator(), request, &response, true);
+    request_context.response = &response;
+    cache.finish(arena.allocator(), &request_context, true);
 
     var later = request;
     later.received_at_ns += 5 * std.time.ns_per_s;
-    const hit = try cache.handle(arena.allocator(), later);
+    const later_context = protocol.Context{ .request = &later };
+    const hit = try cache.handle(arena.allocator(), &later_context);
     var cached_response = hit.respond;
     defer cached_response.deinit();
     try std.testing.expectEqual(@as(u16, 200), cached_response.status);
@@ -489,11 +495,13 @@ test "缓存重用显式公开响应并区分 host 与 query" {
 
     var other_query = later;
     other_query.query = "page=2";
-    try std.testing.expect((try cache.handle(arena.allocator(), other_query)) == .next);
+    const other_query_context = protocol.Context{ .request = &other_query };
+    try std.testing.expect((try cache.handle(arena.allocator(), &other_query_context)) == .next);
 
     var other_host = later;
     other_host.headers = &.{.{ .name = "host", .value = "other.example.test" }};
-    try std.testing.expect((try cache.handle(arena.allocator(), other_host)) == .next);
+    const other_host_context = protocol.Context{ .request = &other_host };
+    try std.testing.expect((try cache.handle(arena.allocator(), &other_host_context)) == .next);
 }
 
 test "缓存绕过私有请求、Vary 响应并于 TTL 到期后 miss" {
@@ -515,6 +523,7 @@ test "缓存绕过私有请求、Vary 响应并于 TTL 到期后 miss" {
         .finished_at_ns = 1_000_000_000,
         .finished_at_wall_ns = 1_700_000_000 * std.time.ns_per_s,
     };
+    var request_context = protocol.Context{ .request = &request };
     var vary_response = protocol.Response{
         .status = 200,
         .headers = &.{
@@ -524,8 +533,10 @@ test "缓存绕过私有请求、Vary 响应并于 TTL 到期后 miss" {
         .body = .{ .bytes = "variant" },
         .no_store = false,
     };
-    cache.finish(arena.allocator(), request, &vary_response, true);
-    try std.testing.expect((try cache.handle(arena.allocator(), request)) == .next);
+    request_context.response = &vary_response;
+    cache.finish(arena.allocator(), &request_context, true);
+    request_context.response = null;
+    try std.testing.expect((try cache.handle(arena.allocator(), &request_context)) == .next);
 
     var fresh_response = protocol.Response{
         .status = 200,
@@ -533,16 +544,19 @@ test "缓存绕过私有请求、Vary 响应并于 TTL 到期后 miss" {
         .body = .{ .bytes = "fresh" },
         .no_store = false,
     };
-    cache.finish(arena.allocator(), request, &fresh_response, true);
+    request_context.response = &fresh_response;
+    cache.finish(arena.allocator(), &request_context, true);
 
     var expired = request;
     expired.received_at_ns += 2 * std.time.ns_per_s;
-    try std.testing.expect((try cache.handle(arena.allocator(), expired)) == .next);
+    const expired_context = protocol.Context{ .request = &expired };
+    try std.testing.expect((try cache.handle(arena.allocator(), &expired_context)) == .next);
 
     var private_request = request;
     private_request.headers = &.{
         .{ .name = "host", .value = "api.example.test" },
         .{ .name = "authorization", .value = "Bearer private" },
     };
-    try std.testing.expect((try cache.handle(arena.allocator(), private_request)) == .next);
+    const private_context = protocol.Context{ .request = &private_request };
+    try std.testing.expect((try cache.handle(arena.allocator(), &private_context)) == .next);
 }

@@ -42,18 +42,21 @@ pub const RequestLogger = struct {
     pub fn init(sink: ?Sink) RequestLogger {
         return .{ .sink = sink };
     }
+
     /// 需要记录响应时使用的 stage。
     pub fn stage(self: *RequestLogger) protocol.Stage {
         return .withFinish(RequestLogger, self);
     }
 
     /// 继续交给数组中的下一级。
-    pub fn handle(_: *RequestLogger, _: Allocator, request: protocol.Request) anyerror!protocol.StageResult {
-        return .{ .next = request };
+    pub fn handle(_: *RequestLogger, _: Allocator, _: *const protocol.Context) anyerror!protocol.StageResult {
+        return .next;
     }
 
-    /// 响应确定后输出一次事件。
-    pub fn finish(self: *RequestLogger, _: Allocator, request: protocol.Request, response: *protocol.Response, _: bool) void {
+    /// 响应确定后输出一次事件；只能读取上下文，不能修改请求或响应。
+    pub fn finish(self: *RequestLogger, _: Allocator, request_context: *const protocol.Context, _: bool) void {
+        const request = request_context.request;
+        const response = request_context.response orelse return;
         const event = Event{
             .method = request.method,
             .path = request.path,
@@ -95,12 +98,10 @@ test "日志记录状态码和耗时但不记录查询串" {
         .received_at_ns = 10,
         .finished_at_ns = 210,
     };
-
-    const result = try logger.handle(std.testing.allocator, request);
-    try std.testing.expectEqualStrings("/items", result.next.path);
-
     var response: protocol.Response = .{ .status = 404 };
-    logger.finish(std.testing.allocator, request, &response, true);
+    const request_context = protocol.Context{ .request = &request, .response = &response };
+
+    logger.finish(std.testing.allocator, &request_context, true);
     try std.testing.expectEqual(@as(u16, 404), probe.event.?.status);
     try std.testing.expectEqual(@as(u64, 200), probe.event.?.duration_ns);
     try std.testing.expectEqualStrings("/items", probe.event.?.path);

@@ -27,6 +27,7 @@ pub const Response = protocol.Response;
 pub const Handler = protocol.Handler;
 pub const Stage = protocol.Stage;
 pub const StageResult = protocol.StageResult;
+pub const Context = protocol.Context;
 pub const Pipeline = protocol.Pipeline;
 pub const Options = protocol.Options;
 pub const Metrics = protocol.Metrics;
@@ -34,6 +35,9 @@ pub const StreamBudget = protocol.StreamBudget;
 pub const RequestLogger = middleware.RequestLogger;
 pub const RateLimit = middleware.RateLimit;
 pub const ResponseCache = middleware.ResponseCache;
+pub const MiddlewareRegistry = middleware.Registry;
+pub const defineMiddleware = middleware.define;
+pub const defineMiddlewareWithFinish = middleware.defineWithFinish;
 pub const middleware_module = middleware;
 
 /// 可停止的服务句柄。

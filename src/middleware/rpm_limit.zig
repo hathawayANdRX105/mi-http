@@ -55,7 +55,8 @@ pub const RateLimit = struct {
     }
 
     /// 放行请求，超额返回带 Retry-After 的 429，表满则返回 503。
-    pub fn handle(self: *RateLimit, allocator: Allocator, request: protocol.Request) anyerror!protocol.StageResult {
+    pub fn handle(self: *RateLimit, allocator: Allocator, request_context: *const protocol.Context) anyerror!protocol.StageResult {
+        const request = request_context.request.*;
         const peer = if (request.peer.len == 0) "unknown" else request.peer;
         if (peer.len > peer_capacity) return .{ .respond = .{ .status = 503 } };
 
@@ -64,7 +65,7 @@ pub const RateLimit = struct {
 
         const client = self.findClient(peer, request.received_at_ns) orelse return .{ .respond = .{ .status = 503 } };
         if (consumeToken(client, self.config.requests_per_minute, request.received_at_ns)) {
-            return .{ .next = request };
+            return .next;
         }
 
         const retry_after = retryAfterSeconds(client.tokens_milli, self.config.requests_per_minute);
@@ -140,16 +141,19 @@ test "RPM 桶按 peer 隔离并在超额时返回 Retry-After" {
     defer arena.deinit();
     const allocator = arena.allocator();
     const request = protocol.Request{ .method = "GET", .path = "/", .peer = "192.0.2.1", .received_at_ns = 1 };
-    const first = try limiter.handle(allocator, request);
-    const second = try limiter.handle(allocator, request);
-    const denied = try limiter.handle(allocator, request);
+    const request_context = protocol.Context{ .request = &request };
+    const first = try limiter.handle(allocator, &request_context);
+    const second = try limiter.handle(allocator, &request_context);
+    const denied = try limiter.handle(allocator, &request_context);
 
     try std.testing.expect(first == .next);
     try std.testing.expect(second == .next);
     try std.testing.expectEqual(@as(u16, 429), denied.respond.status);
     try std.testing.expectEqualStrings("30", denied.respond.headers[0].value);
 
-    const other_peer = try limiter.handle(allocator, .{ .method = "GET", .path = "/", .peer = "192.0.2.2", .received_at_ns = 1 });
+    const other_request = protocol.Request{ .method = "GET", .path = "/", .peer = "192.0.2.2", .received_at_ns = 1 };
+    const other_context = protocol.Context{ .request = &other_request };
+    const other_peer = try limiter.handle(allocator, &other_context);
     try std.testing.expect(other_peer == .next);
 }
 

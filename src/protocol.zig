@@ -116,6 +116,19 @@ pub const Response = struct {
     }
 };
 
+/// 中间件可见的受限请求与响应视图。
+pub const Context = struct {
+    /// 只读请求视图；中间件不能替换或修改它。
+    request: *const Request,
+    /// 响应产生后由管线填入；运行阶段为空。
+    response: ?*const Response = null,
+
+    /// 按名字读取请求头。
+    pub fn header(self: Context, name: []const u8) ?[]const u8 {
+        return self.request.header(name);
+    }
+};
+
 fn HandlerImpl(comptime T: type) type {
     return struct {
         fn handle(context: *anyopaque, allocator: Allocator, request: Request) anyerror!Response {
@@ -143,15 +156,17 @@ pub const Handler = struct {
 
 /// 一个 stage 在请求管线中的明确结果。
 pub const StageResult = union(enum) {
-    next: Request,
+    /// 继续交给下一级 stage。
+    next,
+    /// 直接返回响应并跳过后续 stage。
     respond: Response,
 };
 
-/// stage 的开始回调与完成观察回调。
+/// stage 的开始回调与可选的完成观察回调。
 pub const Stage = struct {
     context: *anyopaque,
-    run_fn: *const fn (*anyopaque, Allocator, Request) anyerror!StageResult,
-    finish_fn: ?*const fn (*anyopaque, Allocator, Request, *Response, bool) void = null,
+    run_fn: *const fn (*anyopaque, Allocator, *const Context) anyerror!StageResult,
+    finish_fn: ?*const fn (*anyopaque, Allocator, *const Context, bool) void = null,
 
     /// 创建只有请求处理回调的 stage；实例必须比 server 活得久。
     pub fn from(comptime T: type, instance: *T) Stage {
@@ -173,14 +188,14 @@ pub const Stage = struct {
 
 fn StageImpl(comptime T: type) type {
     return struct {
-        fn run(context: *anyopaque, allocator: Allocator, request: Request) anyerror!StageResult {
+        fn run(context: *anyopaque, allocator: Allocator, request_context: *const Context) anyerror!StageResult {
             const self: *T = @ptrCast(@alignCast(context));
-            return self.handle(allocator, request);
+            return self.handle(allocator, request_context);
         }
 
-        fn finish(context: *anyopaque, allocator: Allocator, request: Request, response: *Response, terminal_ran: bool) void {
+        fn finish(context: *anyopaque, allocator: Allocator, request_context: *const Context, terminal_ran: bool) void {
             const self: *T = @ptrCast(@alignCast(context));
-            self.finish(allocator, request, response, terminal_ran);
+            self.finish(allocator, request_context, terminal_ran);
         }
     };
 }
@@ -199,6 +214,8 @@ pub const Pipeline = struct {
                 current.received_at_wall_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
             }
         }
+
+        var request_context = Context{ .request = &current };
         var entered: usize = 0;
         var short_circuited = false;
         var response: Response = undefined;
@@ -206,7 +223,7 @@ pub const Pipeline = struct {
 
         for (self.stages, 0..) |stage, index| {
             entered = index + 1;
-            const result = stage.run_fn(stage.context, allocator, current) catch |err| {
+            const result = stage.run_fn(stage.context, allocator, &request_context) catch |err| {
                 execution_error = err;
                 short_circuited = true;
                 response = .{ .status = 500 };
@@ -214,7 +231,7 @@ pub const Pipeline = struct {
             };
 
             switch (result) {
-                .next => |next_request| current = next_request,
+                .next => {},
                 .respond => |short_response| {
                     response = short_response;
                     short_circuited = true;
@@ -235,8 +252,9 @@ pub const Pipeline = struct {
             current.finished_at_ns = monotonicNowNs(io);
             current.finished_at_wall_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
         }
+        request_context.response = &response;
         for (self.stages[0..entered]) |stage| {
-            if (stage.finish_fn) |finish| finish(stage.context, allocator, current, &response, terminal_ran);
+            if (stage.finish_fn) |finish| finish(stage.context, allocator, &request_context, terminal_ran);
         }
 
         if (execution_error) |err| return err;
@@ -445,25 +463,22 @@ const PipelineTestStage = struct {
     tag: u8,
     deny: bool = false,
 
-    fn handle(self: *PipelineTestStage, allocator: Allocator, request: Request) anyerror!StageResult {
+    fn handle(self: *PipelineTestStage, allocator: Allocator, _: *const Context) anyerror!StageResult {
         try self.order.append(allocator, self.tag);
 
         if (self.deny) {
             return .{ .respond = .{ .status = 401, .body = .{ .bytes = "" } } };
         }
 
-        // 修改请求再交给下一级，验证 next 载荷生效。
-        var next_request = request;
-        next_request.query = try std.fmt.allocPrint(allocator, "stage={c}", .{self.tag});
-        return .{ .next = next_request };
+        return .next;
     }
-    pub fn finish(_: *PipelineTestStage, _: Allocator, _: Request, _: *Response, _: bool) void {}
+    pub fn finish(_: *PipelineTestStage, _: Allocator, _: *const Context, _: bool) void {}
 };
 
 const PipelineTestCore = struct {
     fn handle(self: *@This(), allocator: Allocator, request: Request) anyerror!Response {
         _ = self;
-        const body = try std.fmt.allocPrint(allocator, "{s}?{s}", .{ request.path, request.query });
+        const body = try std.fmt.allocPrint(allocator, "{s}", .{request.path});
         return .{ .status = 200, .body = .{ .bytes = body } };
     }
 };
@@ -492,7 +507,7 @@ test "Pipeline：按数组顺序执行，短路时停止" {
     try std.testing.expectEqual(@as(u16, 200), response.status);
     // 两级都执行，最后一级修改的 query 传给终端。
     try std.testing.expectEqualStrings("ab", order.items);
-    try std.testing.expectEqualStrings("/x?stage=b", response.body.bytes);
+    try std.testing.expectEqualStrings("/x", response.body.bytes);
 
     // 中间级短路：后续 Stage 与终端都不运行。
     var deny_stage: PipelineTestStage = .{ .order = &order, .tag = 'd', .deny = true };
@@ -516,12 +531,12 @@ test "Pipeline：完成回调按顺序观察短路响应" {
         marker: u8,
         deny: bool = false,
 
-        fn handle(self: *@This(), _: Allocator, request: Request) anyerror!StageResult {
+        fn handle(self: *@This(), _: Allocator, _: *const Context) anyerror!StageResult {
             if (self.deny) return .{ .respond = .{ .status = 429 } };
-            return .{ .next = request };
+            return .next;
         }
 
-        pub fn finish(self: *@This(), _: Allocator, _: Request, _: *Response, _: bool) void {
+        pub fn finish(self: *@This(), _: Allocator, _: *const Context, _: bool) void {
             self.order.append(std.testing.allocator, self.marker) catch unreachable;
         }
     };
