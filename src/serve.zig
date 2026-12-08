@@ -12,10 +12,11 @@
 //! 分层规则：仅依赖 `http_serve -> httpx`。
 
 const std = @import("std");
-const protocol = @import("protocol.zig");
+const protocol = @import("protocol");
 const h2 = @import("http2.zig");
 const h3 = @import("http3.zig");
 
+const middleware = @import("middleware");
 const Allocator = std.mem.Allocator;
 
 pub const Header = protocol.Header;
@@ -26,10 +27,18 @@ pub const Response = protocol.Response;
 pub const Handler = protocol.Handler;
 pub const Stage = protocol.Stage;
 pub const StageResult = protocol.StageResult;
+pub const Context = protocol.Context;
 pub const Pipeline = protocol.Pipeline;
 pub const Options = protocol.Options;
 pub const Metrics = protocol.Metrics;
 pub const StreamBudget = protocol.StreamBudget;
+pub const RequestLogger = middleware.RequestLogger;
+pub const RateLimit = middleware.RateLimit;
+pub const ResponseCache = middleware.ResponseCache;
+pub const MiddlewareRegistry = middleware.Registry;
+pub const defineMiddleware = middleware.define;
+pub const defineMiddlewareWithFinish = middleware.defineWithFinish;
+pub const middleware_module = middleware;
 
 /// 可停止的服务句柄。
 ///
@@ -126,6 +135,7 @@ pub const Server = struct {
 
     /// 释放 listener 与连接池；只能在 `serve` 返回后调用。
     pub fn deinit(self: *Server) void {
+        self.h3_stop.store(true, .release);
         if (self.h3_thread) |thread| thread.join();
         self.listener.deinit(self.io);
         self.pool.deinit();
@@ -152,6 +162,7 @@ pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
 
     var effective_options = options;
     effective_options.stream_budget = stream_budget;
+    effective_options.io = io;
 
     var server = try a.create(Server);
     errdefer a.destroy(server);
@@ -179,7 +190,6 @@ pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
         else
             listen_port(options.listen);
 
-        errdefer server.h3_thread.?.join();
         server.h3_thread = try std.Thread.spawn(
             .{ .stack_size = worker_stack_bytes },
             h3ThreadMain,
@@ -826,13 +836,14 @@ fn serveHttp1(
             .headers = hdrs.items,
             .body = body,
             .peer = peer,
+            .scheme = "http",
         };
 
         if (options.metrics) |metrics| {
             _ = metrics.requests_total.fetchAdd(1, .monotonic);
         }
 
-        const response = options.handler.handle(arena_allocator, request) catch |err| {
+        const response = options.handle(arena_allocator, request) catch |err| {
             // 处理器泄漏了未转换的错误：返回 500 错误信封，而不是断开 socket。
             var buf: [256]u8 = undefined;
             const body500 = std.fmt.bufPrint(
@@ -1001,8 +1012,8 @@ fn headerList(a: Allocator, response: Response) ![]const std.http.Header {
     for (response.headers) |header| {
         try out.append(a, .{ .name = header.name, .value = header.value });
     }
-    if (response.no_store) {
-        try out.append(a, .{ .name = "cache-control", .value = "no-store" });
+    if (response.cacheControl()) |header| {
+        try out.append(a, .{ .name = header.name, .value = header.value });
     }
     return out.items;
 }
@@ -1424,4 +1435,50 @@ test "stop：drain 到期强制 shutdown 在册连接" {
     var read_buffer: [4]u8 = undefined;
     var reader = pair.client.reader(io, &read_buffer);
     try std.testing.expectEqual(@as(usize, 0), try reader.interface.readSliceShort(&read_buffer));
+}
+
+test "HTTP1 中间件：缓存命中最短路径跳过终端 handler" {
+    const Terminal = struct {
+        calls: usize = 0,
+
+        pub fn handle(self: *@This(), _: Allocator, _: Request) anyerror!Response {
+            self.calls += 1;
+            return .{
+                .status = 200,
+                .headers = &.{.{ .name = "cache-control", .value = "public, max-age=60" }},
+                .body = .{ .bytes = "cached" },
+                .no_store = false,
+            };
+        }
+    };
+
+    const input =
+        "GET /item HTTP/1.1\r\nhost: h\r\n\r\n" ++
+        "GET /item HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n";
+    var reader: std.Io.Reader = .fixed(input);
+    var output: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&output);
+
+    var terminal = Terminal{};
+    var cache = try ResponseCache.init(std.testing.allocator, std.testing.io, .{
+        .max_entries = 2,
+        .max_bytes = 2048,
+        .max_entry_bytes = 1024,
+    });
+    defer cache.deinit();
+
+    const stages = [_]Stage{cache.stage()};
+    const options = Options{
+        .listen = "",
+        .handler = Handler.from(Terminal, &terminal),
+        .middlewares = &stages,
+        .io = std.testing.io,
+    };
+    try serveHttp1(std.testing.io, null, &reader, &writer, options, "127.0.0.1");
+
+    try std.testing.expectEqual(@as(usize, 1), terminal.calls);
+    const written = writer.buffered();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, written, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, written, "age: 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "cached") != null);
 }

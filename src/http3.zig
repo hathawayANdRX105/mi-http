@@ -9,9 +9,11 @@
 
 const std = @import("std");
 const httpx = @import("httpx");
-const protocol = @import("protocol.zig");
+const protocol = @import("protocol");
 
 const Allocator = std.mem.Allocator;
+/// 单次 H3 发送分片，避免大响应被 QUIC 窗口整体阻塞。
+const pending_chunk_bytes: usize = 8 * 1024;
 const quic_conn = httpx.protocols.quic.connection;
 const quic_hs = httpx.protocols.quic.handshake;
 const quic_packet = httpx.protocols.quic.packet;
@@ -51,6 +53,10 @@ pub const ConnectionOptions = struct {
 /// 每条请求流的状态。
 const RequestState = struct {
     sid: u64,
+    peer_text: [64]u8 = @splat(0),
+    peer_len: usize = 0,
+    /// 请求头字符串的副本，回调返回后仍有效。
+    fields_arena: std.heap.ArenaAllocator,
     allocator: Allocator,
     /// 该流的 QPACK 发送状态；同一流的 DATA 帧必须用同一个实例编码。
     request_stream: h3_conn.RequestStream,
@@ -71,16 +77,29 @@ const RequestState = struct {
     /// 已拉取但还没发完的块。
     response_chunk: ?[]u8 = null,
     response_chunk_offset: usize = 0,
+    /// 整段响应待发送字节与偏移。
+    pending_bytes: ?[]u8 = null,
+    pending_offset: usize = 0,
     /// 响应头已发送。
     headers_sent: bool = false,
+    /// 流式响应 context 可能引用的请求 arena。
+    response_arena: ?*std.heap.ArenaAllocator = null,
     /// 响应体已结束。
     response_done: bool = false,
+    /// 最后一帧因窗口阻塞，等待重试。
+    end_pending: bool = false,
 
     fn deinit(self: *RequestState) void {
         self.fields.deinit(self.allocator);
+        self.fields_arena.deinit();
         self.body.deinit(self.allocator);
         if (self.response_chunk) |chunk| self.allocator.free(chunk);
+        if (self.pending_bytes) |bytes| self.allocator.free(bytes);
         if (self.response_stream) |*stream| stream.deinit();
+        if (self.response_arena) |arena| {
+            arena.deinit();
+            self.allocator.destroy(arena);
+        }
         self.allocator.destroy(self);
     }
 };
@@ -94,6 +113,7 @@ const RequestPump = struct {
     requests: *std.AutoHashMap(u64, *RequestState),
     ready: *std.ArrayList(u64),
     last_activity_ms: *u64,
+    peer: ?std.Io.net.IpAddress = null,
     err: ?anyerror = null,
 
     fn getOrCreate(self: *RequestPump, sid: u64) ?*RequestState {
@@ -106,10 +126,14 @@ const RequestPump = struct {
         state.* = .{
             .sid = sid,
             .allocator = self.allocator,
+            .fields_arena = std.heap.ArenaAllocator.init(self.allocator),
             .request_stream = self.h3.createRequestStream(sid),
         };
+        if (self.peer) |peer_address| {
+            state.peer_len = formatPeerIp(&state.peer_text, peer_address);
+        }
         self.requests.put(sid, state) catch {
-            self.allocator.destroy(state);
+            state.deinit();
             self.err = error.OutOfMemory;
             return null;
         };
@@ -159,7 +183,15 @@ const RequestPump = struct {
         const self: *RequestPump = @ptrCast(@alignCast(ctx.?));
         const state = self.getOrCreate(sid) orelse return;
         for (fields) |field| {
-            state.fields.append(self.allocator, field) catch {
+            const name = state.fields_arena.allocator().dupe(u8, field.name) catch {
+                state.failed = true;
+                return;
+            };
+            const value = state.fields_arena.allocator().dupe(u8, field.value) catch {
+                state.failed = true;
+                return;
+            };
+            state.fields.append(self.allocator, .{ .name = name, .value = value }) catch {
                 state.failed = true;
                 return;
             };
@@ -204,6 +236,23 @@ const RequestPump = struct {
         self.queue(state);
     }
 };
+
+fn formatPeerIp(buffer: *[64]u8, address: std.Io.net.IpAddress) usize {
+    var writer: std.Io.Writer = .fixed(buffer);
+    switch (address) {
+        .ip4 => |ip4| {
+            for (ip4.bytes, 0..) |octet, index| {
+                if (index != 0) writer.writeAll(".") catch unreachable;
+                writer.print("{d}", .{octet}) catch unreachable;
+            }
+        },
+        .ip6 => |ip6| {
+            const value = std.Io.net.Ip6Address.Unresolved{ .bytes = ip6.bytes, .interface_name = null };
+            writer.print("{f}", .{value}) catch unreachable;
+        },
+    }
+    return writer.buffered().len;
+}
 
 /// 在 UDP 端点上服务 HTTP/3 请求，直到端点关闭。
 ///
@@ -319,6 +368,7 @@ fn serveOneConnection(
         .requests = &requests,
         .ready = &ready,
         .last_activity_ms = &last_activity_ms,
+        .peer = endpoint.peer,
     };
 
     h3.cbs = .{
@@ -347,6 +397,7 @@ fn serveOneConnection(
         if (parsed.header.type != .initial) continue;
         quic.acceptInitial(parsed.header.dcid) catch |err| return err;
         _ = endpoint.receiveFrom(d.data, d.from, @intCast(clock.monotonicMillis(io))) catch continue;
+        pump_ctx.peer = endpoint.peer;
         booted = true;
     }
     if (stop.load(.acquire)) return;
@@ -455,8 +506,13 @@ fn dispatchRequest(
     state: *RequestState,
     options: protocol.Options,
 ) !DispatchOutcome {
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
+    const arena = try a.create(std.heap.ArenaAllocator);
+    arena.* = std.heap.ArenaAllocator.init(a);
+    var arena_owned = false;
+    defer if (!arena_owned) {
+        arena.deinit();
+        a.destroy(arena);
+    };
     const arena_allocator = arena.allocator();
 
     var method: []const u8 = "GET";
@@ -504,14 +560,15 @@ fn dispatchRequest(
         .query = query,
         .headers = headers[0..header_count],
         .body = state.body.items,
-        .peer = "",
+        .scheme = "https",
+        .peer = state.peer_text[0..state.peer_len],
     };
 
     if (options.metrics) |metrics| {
         _ = metrics.requests_total.fetchAdd(1, .monotonic);
     }
 
-    var response = try options.handler.handle(arena_allocator, request);
+    var response = try options.handle(arena_allocator, request);
     defer response.deinit();
 
     var response_headers = std.ArrayList(h3_qpack.FieldLine).empty;
@@ -537,6 +594,9 @@ fn dispatchRequest(
     if (response.content_type) |content_type| {
         try response_headers.append(arena_allocator, .{ .name = "content-type", .value = content_type });
     }
+    if (response.cacheControl()) |header| {
+        try response_headers.append(arena_allocator, .{ .name = header.name, .value = header.value });
+    }
 
     const head = try state.request_stream.buildResponseHeaders(response.status, response_headers.items);
     defer a.free(head);
@@ -546,22 +606,22 @@ fn dispatchRequest(
 
     switch (response.body) {
         .empty => {
-            try h3.sendStreamBytes(quic, state.sid, head, true, now_ms);
-            h3.discardRequestStream(state.sid);
-            return .complete;
+            state.pending_bytes = try a.dupe(u8, head);
+            state.pending_offset = 0;
+            state.headers_sent = true;
+            return .streaming;
         },
         .bytes => |bytes| {
             const data = try state.request_stream.buildData(bytes);
             defer a.free(data);
 
             const wire = try a.alloc(u8, head.len + data.len);
-            defer a.free(wire);
             @memcpy(wire[0..head.len], head);
             @memcpy(wire[head.len..], data);
-
-            try h3.sendStreamBytes(quic, state.sid, wire, true, now_ms);
-            h3.discardRequestStream(state.sid);
-            return .complete;
+            state.pending_bytes = wire;
+            state.pending_offset = 0;
+            state.headers_sent = true;
+            return .streaming;
         },
         .stream => |stream| {
             // 流式响应：先发头（不带 content-length），再逐块发 DATA。
@@ -570,6 +630,8 @@ fn dispatchRequest(
             try h3.sendStreamBytes(quic, state.sid, head, false, now_ms);
             state.headers_sent = true;
             state.response_stream = stream;
+            state.response_arena = arena;
+            arena_owned = true;
             response.body = .empty;
             return .streaming;
         },
@@ -593,6 +655,30 @@ fn drainStreams(
 
     for (ids.items) |sid| {
         const state = requests.get(sid) orelse continue;
+
+        // 整段响应按窗口可承受的分片推进，SendBlocked 时下一轮重试。
+        if (state.pending_bytes) |wire| {
+            const remaining = wire[state.pending_offset..];
+            const send_len = @min(remaining.len, pending_chunk_bytes);
+            const last = state.pending_offset + send_len == wire.len;
+
+            h3.sendStreamBytes(quic, sid, remaining[0..send_len], last, now_ms) catch |err| {
+                if (err == error.SendBlocked) continue;
+                return err;
+            };
+            state.pending_offset += send_len;
+
+            if (last) {
+                requests.allocator.free(wire);
+                state.pending_bytes = null;
+                state.pending_offset = 0;
+                state.response_done = true;
+                h3.discardRequestStream(sid);
+                _ = requests.remove(sid);
+                state.deinit();
+            }
+            continue;
+        }
 
         // 先发完上一块的剩余部分。
         if (state.response_chunk) |chunk| {
@@ -619,8 +705,24 @@ fn drainStreams(
             }
         }
 
+        if (state.end_pending) {
+            h3.sendStreamBytes(quic, sid, "", true, now_ms) catch |err| {
+                if (err == error.SendBlocked) continue;
+                return err;
+            };
+            state.end_pending = false;
+            state.response_done = true;
+            h3.discardRequestStream(sid);
+            _ = requests.remove(sid);
+            state.deinit();
+            continue;
+        }
+
         const stream = state.response_stream orelse {
             state.response_done = true;
+            h3.discardRequestStream(sid);
+            _ = requests.remove(sid);
+            state.deinit();
             continue;
         };
 
@@ -631,15 +733,25 @@ fn drainStreams(
             state.response_done = true;
             h3.sendStreamBytes(quic, sid, "", true, now_ms) catch {};
             h3.discardRequestStream(sid);
+            _ = requests.remove(sid);
+            state.deinit();
             return err;
         };
 
         const chunk = next_chunk orelse {
             stream.deinit();
             state.response_stream = null;
+            h3.sendStreamBytes(quic, sid, "", true, now_ms) catch |err| {
+                if (err == error.SendBlocked) {
+                    state.end_pending = true;
+                    continue;
+                }
+                return err;
+            };
             state.response_done = true;
-            h3.sendStreamBytes(quic, sid, "", true, now_ms) catch {};
             h3.discardRequestStream(sid);
+            _ = requests.remove(sid);
+            state.deinit();
             continue;
         };
 
@@ -665,6 +777,7 @@ fn drainStreams(
             requests.allocator.free(owned);
             return err;
         };
+        requests.allocator.free(owned);
     }
 }
 

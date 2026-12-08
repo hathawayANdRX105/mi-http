@@ -12,11 +12,26 @@ pub fn build(b: *std.Build) void {
     const httpx_dep = b.dependency("httpx", .{ .target = target, .optimize = optimize });
     const httpx_mod = httpx_dep.module("httpx");
 
+    const protocol_mod = b.createModule(.{
+        .root_source_file = b.path("src/protocol.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const middleware_mod = b.createModule(.{
+        .root_source_file = b.path("src/middleware/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    middleware_mod.addImport("protocol", protocol_mod);
     const http_serve = b.addModule("http_serve", .{
         .root_source_file = b.path("src/serve.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "httpx", .module = httpx_mod }},
+        .imports = &.{
+            .{ .name = "httpx", .module = httpx_mod },
+            .{ .name = "protocol", .module = protocol_mod },
+            .{ .name = "middleware", .module = middleware_mod },
+        },
     });
 
     // 通用路径路由器：不依赖 httpx，也不认识业务 handler 的具体类型。
@@ -26,6 +41,37 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // 示例只依赖对外 http_serve 模块，验证外部项目能这样使用本库。
+    const example_exe = b.addExecutable(.{
+        .name = "middleware-example",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("example/usage.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "http_serve", .module = http_serve }},
+        }),
+    });
+    const example_step = b.step("example", "Build the middleware example");
+    example_step.dependOn(&example_exe.step);
+    const run_example = b.addRunArtifact(example_exe);
+    const run_example_step = b.step("run-example", "Run the middleware example");
+    run_example_step.dependOn(&run_example.step);
+
+    const middleware_example_exe = b.addExecutable(.{
+        .name = "middleware-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("example/middleware.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "http_serve", .module = http_serve }},
+        }),
+    });
+    const middleware_example_step = b.step("middleware-example", "Build the middleware demo");
+    middleware_example_step.dependOn(&middleware_example_exe.step);
+    const run_middleware_example = b.addRunArtifact(middleware_example_exe);
+    const run_middleware_example_step = b.step("run-middleware-example", "Run the middleware demo");
+    run_middleware_example_step.dependOn(&run_middleware_example.step);
+
     var test_step = b.step("test", "Run HTTP transport and router tests");
     const tests = b.addTest(.{ .root_module = http_serve });
     test_step.dependOn(&b.addRunArtifact(tests).step);
@@ -34,7 +80,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/http2.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "httpx", .module = httpx_mod }},
+        .imports = &.{
+            .{ .name = "httpx", .module = httpx_mod },
+            .{ .name = "protocol", .module = protocol_mod },
+        },
     });
     const http2_test = b.addTest(.{ .root_module = http2_tests });
     test_step.dependOn(&b.addRunArtifact(http2_test).step);
@@ -46,8 +95,19 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/http3.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "httpx", .module = httpx_mod }},
+        .imports = &.{
+            .{ .name = "httpx", .module = httpx_mod },
+            .{ .name = "protocol", .module = protocol_mod },
+        },
     });
     const http3_test = b.addTest(.{ .root_module = http3_tests });
     test_step.dependOn(&b.addRunArtifact(http3_test).step);
+    const middleware_tests = b.createModule(.{
+        .root_source_file = b.path("src/middleware/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
+    });
+    const middleware_test = b.addTest(.{ .root_module = middleware_tests });
+    test_step.dependOn(&b.addRunArtifact(middleware_test).step);
 }

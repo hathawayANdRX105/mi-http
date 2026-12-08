@@ -1,5 +1,5 @@
 const std = @import("std");
-const protocol = @import("protocol.zig");
+const protocol = @import("protocol");
 const httpx = @import("httpx");
 
 /// h2 —— HTTP/2 传输桥接（当前 h2c prior knowledge，后续 TLS-ALPN）。
@@ -35,7 +35,7 @@ pub const StreamIo = struct {
 };
 
 pub const ServerOptions = struct {
-    handler: protocol.Handler,
+    dispatcher: protocol.RequestDispatcher,
     max_body_size: usize = max_body_size,
 };
 
@@ -303,15 +303,21 @@ fn dispatchReady(state: *ConnectionState) !void {
             resp = .{ .status = 413 };
         } else {
             _ = st.arena.reset(.retain_capacity);
+            const target = st.path.items;
+            const query_index = std.mem.indexOfScalar(u8, target, '?');
+            const path = if (query_index) |index| target[0..index] else target;
+            const query = if (query_index) |index| target[index + 1 ..] else "";
             const request = protocol.Request{
                 .method = st.method.items,
-                .path = st.path.items,
+                .path = path,
+                .query = query,
                 .headers = st.hdrs.items,
                 .body = st.body.items,
                 .peer = state.peer,
             };
-            resp = state.options.handler.handle(st.arena.allocator(), request) catch .{ .status = 500 };
+            resp = state.options.dispatcher.handle(st.arena.allocator(), request) catch .{ .status = 500 };
         }
+        defer resp.deinit();
 
         const is_head = std.mem.eql(u8, st.method.items, "HEAD");
         const is_connect = std.mem.eql(u8, st.method.items, "CONNECT");
@@ -345,19 +351,22 @@ fn dispatchReady(state: *ConnectionState) !void {
             try fields.append(state.allocator, .{ .name = "content-type", .value = content_type });
         }
         for (resp.headers) |h| try appendResponseHeader(state, &fields, h);
-        if (resp.no_store) {
-            try fields.append(state.allocator, .{ .name = "cache-control", .value = "no-store" });
+        if (resp.cacheControl()) |header| {
+            try fields.append(state.allocator, .{ .name = header.name, .value = header.value });
         }
         if (!send_body) {
-            // HEAD/204/304/CONNECT 不发 body：流式响应体在此释放，否则
-            // ByteStream 无人 deinit 直接泄漏。
-            resp.body.deinit();
             try state.session.sendHeaders(sid, fields.items, true);
+            resp.deinit();
             state.remove(sid);
             continue;
         }
 
-        try state.session.sendHeaders(sid, fields.items, false);
+        const body_empty = responseBodyIsEmpty(resp);
+        try state.session.sendHeaders(sid, fields.items, body_empty);
+        if (body_empty) {
+            state.remove(sid);
+            continue;
+        }
         st.responsePending = true;
 
         switch (resp.body) {
@@ -388,6 +397,15 @@ fn appendResponseHeader(state: *ConnectionState, fields: *std.ArrayList(hpack.He
     if (std.ascii.eqlIgnoreCase(h.name, "proxy-connection")) return;
 
     try fields.append(state.allocator, .{ .name = h.name, .value = h.value });
+}
+
+/// 响应是否没有需要发送的 body 字节。
+fn responseBodyIsEmpty(response: protocol.Response) bool {
+    return switch (response.body) {
+        .empty => true,
+        .bytes => |bytes| bytes.len == 0,
+        .stream => false,
+    };
 }
 
 /// 按流量控制窗口发送响应体。
@@ -524,7 +542,7 @@ pub fn serve(
         .readFn = SocketIo.read,
         .writeAllFn = SocketIo.writeAll,
     }, .{
-        .handler = options.handler,
+        .dispatcher = options.dispatcher(),
         .max_body_size = options.max_body_bytes,
     }, peer, "");
 }
@@ -535,4 +553,12 @@ test "检测 HTTP/2 前导字节" {
     try std.testing.expect(!isH2Preface("GET /resource HTTP/1.1\r\n"));
     try std.testing.expect(!isH2Preface("PRI * HTTP/2.0")); // 截断
     try std.testing.expect(!isH2Preface(""));
+}
+
+test "空响应体应直接结束 HTTP/2 流" {
+    try std.testing.expect(responseBodyIsEmpty(.{ .body = .empty }));
+    try std.testing.expect(responseBodyIsEmpty(.{ .body = .{ .bytes = "" } }));
+    try std.testing.expect(!responseBodyIsEmpty(.{ .body = .{ .bytes = "x" } }));
+    const probe: protocol.ByteStream = undefined;
+    try std.testing.expect(!responseBodyIsEmpty(.{ .body = .{ .stream = probe } }));
 }
