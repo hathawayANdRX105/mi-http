@@ -60,15 +60,18 @@ pub const RateLimit = struct {
         const peer = if (request.peer.len == 0) "unknown" else request.peer;
         if (peer.len > peer_capacity) return .{ .respond = .{ .status = 503 } };
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        var retry_after: u64 = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
-        const client = self.findClient(peer, request.received_at_ns) orelse return .{ .respond = .{ .status = 503 } };
-        if (consumeToken(client, self.config.requests_per_minute, request.received_at_ns)) {
-            return .next;
+            const client = self.findClient(peer, request.received_at_ns) orelse return .{ .respond = .{ .status = 503 } };
+            if (consumeToken(client, self.config.requests_per_minute, request.received_at_ns)) {
+                return .next;
+            }
+            retry_after = retryAfterSeconds(client.tokens_milli, self.config.requests_per_minute);
         }
 
-        const retry_after = retryAfterSeconds(client.tokens_milli, self.config.requests_per_minute);
         const retry_text = try std.fmt.allocPrint(allocator, "{d}", .{retry_after});
         errdefer allocator.free(retry_text);
         const response_headers = try allocator.alloc(Header, 1);

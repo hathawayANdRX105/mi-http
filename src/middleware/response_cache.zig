@@ -112,6 +112,9 @@ pub const ResponseCache = struct {
         const initial_age_seconds = responseInitialAge(response.headers, request);
         if (initial_age_seconds == null) return;
 
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
         var new_entry = self.createEntry(
             key,
             response,
@@ -124,9 +127,6 @@ pub const ResponseCache = struct {
             self.freeEntry(&new_entry);
             return;
         }
-
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
 
         var destination: ?*?Entry = null;
         for (self.entries) |*slot| {
@@ -432,9 +432,12 @@ fn cloneResponse(allocator: Allocator, entry: Entry, age_ns: u64) !protocol.Resp
     }
     const age_seconds = entry.initial_age_seconds +| age_ns / std.time.ns_per_s;
     const age_name = try allocator.dupe(u8, "age");
-    errdefer allocator.free(age_name);
-    const age_text = try std.fmt.allocPrint(allocator, "{d}", .{age_seconds});
+    const age_text = std.fmt.allocPrint(allocator, "{d}", .{age_seconds}) catch |err| {
+        allocator.free(age_name);
+        return err;
+    };
     headers[initialized] = .{ .name = age_name, .value = age_text };
+    initialized += 1;
     const content_type = if (entry.content_type) |value| try allocator.dupe(u8, value) else null;
     errdefer if (content_type) |value| allocator.free(value);
     const body = if (entry.body.len == 0) &.{} else try allocator.dupe(u8, entry.body);

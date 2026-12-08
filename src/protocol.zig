@@ -585,6 +585,20 @@ test "Pipeline：完成回调按顺序观察短路响应" {
     try std.testing.expectEqualStrings("ab", order.items);
 }
 
+test "Stage：handle 必需，finish 只在 withFinish 注册" {
+    const Probe = struct {
+        pub fn handle(_: *@This(), _: Allocator, _: *const Context) anyerror!StageResult {
+            return .next;
+        }
+
+        pub fn finish(_: *@This(), _: Allocator, _: *const Context, _: bool) void {}
+    };
+
+    var probe = Probe{};
+    try std.testing.expect(Stage.from(Probe, &probe).finish_fn == null);
+    try std.testing.expect(Stage.withFinish(Probe, &probe).finish_fn != null);
+}
+
 test "StreamBudget：占用、超限与释放" {
     var budget = StreamBudget{ .limit = 2 };
 

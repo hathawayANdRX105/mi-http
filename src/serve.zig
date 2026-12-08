@@ -135,6 +135,7 @@ pub const Server = struct {
 
     /// 释放 listener 与连接池；只能在 `serve` 返回后调用。
     pub fn deinit(self: *Server) void {
+        self.h3_stop.store(true, .release);
         if (self.h3_thread) |thread| thread.join();
         self.listener.deinit(self.io);
         self.pool.deinit();
@@ -189,7 +190,6 @@ pub fn start(a: Allocator, io: std.Io, options: Options) !*Server {
         else
             listen_port(options.listen);
 
-        errdefer server.h3_thread.?.join();
         server.h3_thread = try std.Thread.spawn(
             .{ .stack_size = worker_stack_bytes },
             h3ThreadMain,

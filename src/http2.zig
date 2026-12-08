@@ -356,11 +356,17 @@ fn dispatchReady(state: *ConnectionState) !void {
         }
         if (!send_body) {
             try state.session.sendHeaders(sid, fields.items, true);
+            resp.deinit();
             state.remove(sid);
             continue;
         }
 
-        try state.session.sendHeaders(sid, fields.items, false);
+        const body_empty = responseBodyIsEmpty(resp);
+        try state.session.sendHeaders(sid, fields.items, body_empty);
+        if (body_empty) {
+            state.remove(sid);
+            continue;
+        }
         st.responsePending = true;
 
         switch (resp.body) {
@@ -391,6 +397,15 @@ fn appendResponseHeader(state: *ConnectionState, fields: *std.ArrayList(hpack.He
     if (std.ascii.eqlIgnoreCase(h.name, "proxy-connection")) return;
 
     try fields.append(state.allocator, .{ .name = h.name, .value = h.value });
+}
+
+/// 响应是否没有需要发送的 body 字节。
+fn responseBodyIsEmpty(response: protocol.Response) bool {
+    return switch (response.body) {
+        .empty => true,
+        .bytes => |bytes| bytes.len == 0,
+        .stream => false,
+    };
 }
 
 /// 按流量控制窗口发送响应体。
@@ -538,4 +553,12 @@ test "检测 HTTP/2 前导字节" {
     try std.testing.expect(!isH2Preface("GET /resource HTTP/1.1\r\n"));
     try std.testing.expect(!isH2Preface("PRI * HTTP/2.0")); // 截断
     try std.testing.expect(!isH2Preface(""));
+}
+
+test "空响应体应直接结束 HTTP/2 流" {
+    try std.testing.expect(responseBodyIsEmpty(.{ .body = .empty }));
+    try std.testing.expect(responseBodyIsEmpty(.{ .body = .{ .bytes = "" } }));
+    try std.testing.expect(!responseBodyIsEmpty(.{ .body = .{ .bytes = "x" } }));
+    const probe: protocol.ByteStream = undefined;
+    try std.testing.expect(!responseBodyIsEmpty(.{ .body = .{ .stream = probe } }));
 }
