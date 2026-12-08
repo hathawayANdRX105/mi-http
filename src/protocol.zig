@@ -162,22 +162,32 @@ pub const StageResult = union(enum) {
     respond: Response,
 };
 
-/// stage 的开始回调与可选的完成观察回调。
+/// 中间件 stage。`handle` 是必需入口；`finish` 只有通过 `withFinish` 注册时才参与。
 pub const Stage = struct {
     context: *anyopaque,
     run_fn: *const fn (*anyopaque, Allocator, *const Context) anyerror!StageResult,
     finish_fn: ?*const fn (*anyopaque, Allocator, *const Context, bool) void = null,
 
-    /// 创建只有请求处理回调的 stage；实例必须比 server 活得久。
+    /// 创建只处理请求的 stage。
+    ///
+    /// `T` 必须声明：
+    /// `pub fn handle(self: *T, allocator: Allocator, ctx: *const Context) anyerror!StageResult`
+    /// 实例必须比 server 活得久。
     pub fn from(comptime T: type, instance: *T) Stage {
+        comptime requireHandle(T);
         return .{
             .context = instance,
             .run_fn = StageImpl(T).run,
         };
     }
 
-    /// 创建同时观察最终响应的 stage；`T.finish` 必须是公开方法。
+    /// 创建同时观察最终响应的 stage。
+    ///
+    /// 除 `handle` 外，`T` 还必须声明：
+    /// `pub fn finish(self: *T, allocator: Allocator, ctx: *const Context, terminal_ran: bool) void`
     pub fn withFinish(comptime T: type, instance: *T) Stage {
+        comptime requireHandle(T);
+        comptime requireFinish(T);
         return .{
             .context = instance,
             .run_fn = StageImpl(T).run,
@@ -185,6 +195,18 @@ pub const Stage = struct {
         };
     }
 };
+
+fn requireHandle(comptime T: type) void {
+    if (!@hasDecl(T, "handle")) {
+        @compileError("中间件 " ++ @typeName(T) ++ " 必须声明公开的 handle 方法");
+    }
+}
+
+fn requireFinish(comptime T: type) void {
+    if (!@hasDecl(T, "finish")) {
+        @compileError("Stage.withFinish 要求 " ++ @typeName(T) ++ " 声明公开的 finish 方法");
+    }
+}
 
 fn StageImpl(comptime T: type) type {
     return struct {
@@ -463,7 +485,7 @@ const PipelineTestStage = struct {
     tag: u8,
     deny: bool = false,
 
-    fn handle(self: *PipelineTestStage, allocator: Allocator, _: *const Context) anyerror!StageResult {
+    pub fn handle(self: *PipelineTestStage, allocator: Allocator, _: *const Context) anyerror!StageResult {
         try self.order.append(allocator, self.tag);
 
         if (self.deny) {
@@ -531,7 +553,7 @@ test "Pipeline：完成回调按顺序观察短路响应" {
         marker: u8,
         deny: bool = false,
 
-        fn handle(self: *@This(), _: Allocator, _: *const Context) anyerror!StageResult {
+        pub fn handle(self: *@This(), _: Allocator, _: *const Context) anyerror!StageResult {
             if (self.deny) return .{ .respond = .{ .status = 429 } };
             return .next;
         }

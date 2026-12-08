@@ -57,6 +57,21 @@ pub fn build(b: *std.Build) void {
     const run_example_step = b.step("run-example", "Run the middleware example");
     run_example_step.dependOn(&run_example.step);
 
+    const middleware_example_exe = b.addExecutable(.{
+        .name = "middleware-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("example/middleware.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "http_serve", .module = http_serve }},
+        }),
+    });
+    const middleware_example_step = b.step("middleware-example", "Build the middleware demo");
+    middleware_example_step.dependOn(&middleware_example_exe.step);
+    const run_middleware_example = b.addRunArtifact(middleware_example_exe);
+    const run_middleware_example_step = b.step("run-middleware-example", "Run the middleware demo");
+    run_middleware_example_step.dependOn(&run_middleware_example.step);
+
     var test_step = b.step("test", "Run HTTP transport and router tests");
     const tests = b.addTest(.{ .root_module = http_serve });
     test_step.dependOn(&b.addRunArtifact(tests).step);

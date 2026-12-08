@@ -43,6 +43,9 @@ jobs:
       - name: Build example
         run: zig build example -Doptimize=${{ matrix.optimize }}
 
+      - name: Run middleware example
+        run: zig build run-middleware-example -Doptimize=${{ matrix.optimize }}
+
   fmt:
     name: zig fmt
     runs-on: ubuntu-latest
