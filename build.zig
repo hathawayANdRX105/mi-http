@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
     const example_exe = b.addExecutable(.{
         .name = "middleware-example",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("example/main.zig"),
+            .root_source_file = b.path("example/usage.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "http_serve", .module = http_serve }},
